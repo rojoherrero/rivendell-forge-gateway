@@ -39,18 +39,22 @@ fn route_classification_matches_spec_009() {
     assert_eq!(mfe.upstream, UpstreamKind::MfCommerce);
     assert_eq!(mfe.strip_prefix, Some("/mf/commerce"));
     assert!(!mfe.requires_auth);
+    assert!(mfe.strip_cookies);
 
     let inv = classify_route("/mf/inventory/remoteEntry.js");
     assert_eq!(inv.upstream, UpstreamKind::MfInventory);
     assert_eq!(inv.strip_prefix, Some("/mf/inventory"));
+    assert!(inv.strip_cookies);
 
     let wf = classify_route("/mf/workforce/remoteEntry.js");
     assert_eq!(wf.upstream, UpstreamKind::MfWorkforce);
     assert_eq!(wf.strip_prefix, Some("/mf/workforce"));
+    assert!(wf.strip_cookies);
 
     let spa = classify_route("/commissions");
     assert_eq!(spa.upstream, UpstreamKind::Web);
     assert!(!spa.requires_auth);
+    assert!(spa.strip_cookies);
 }
 
 #[test]

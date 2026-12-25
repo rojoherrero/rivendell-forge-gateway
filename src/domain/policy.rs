@@ -34,7 +34,7 @@ pub fn classify_route(path: &str) -> RouteDecision {
             rewrite_path: None,
             requires_auth: false,
             rate_limited: false,
-            strip_cookies: false,
+            strip_cookies: true,
         },
     }
 }
@@ -79,7 +79,7 @@ fn mfe_route(upstream: UpstreamKind, prefix: &'static str) -> RouteDecision {
         rewrite_path: None,
         requires_auth: false,
         rate_limited: false,
-        strip_cookies: false,
+        strip_cookies: true,
     }
 }
 

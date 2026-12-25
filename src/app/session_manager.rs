@@ -9,6 +9,8 @@ use crate::domain::errors::GatewayError;
 use crate::domain::model::SessionTokens;
 use crate::domain::ports::IdentityClient;
 
+const MAX_GRACE_ENTRIES: usize = 10_000;
+
 type RefreshOutcome = Result<SessionTokens, GatewayError>;
 
 struct GraceEntry {
@@ -22,26 +24,38 @@ struct RefreshState {
 }
 
 /// Coordinates server-side refresh-token rotation across concurrent browser requests:
-/// - Coalesces in-flight refresh calls sharing the same refresh token (single-flight).
-/// - Retains a short-lived grace cache (`refresh_grace_ttl`, default 15s) keyed by
+/// - Coalesces in-flight refresh calls sharing the same refresh token (single-flight),
+///   running the upstream refresh inside a detached task so leader cancellation never
+///   poisons followers or leaks in-flight entries.
+/// - Retains a bounded short-lived grace cache (`refresh_grace_ttl`, default 15s) keyed by
 ///   `SHA-256(old_refresh_token)` so straggler parallel requests arriving before the
 ///   browser applies `Set-Cookie` do not trigger false refresh-reuse revocation.
-/// - Immediately evicts grace entries on logout.
+/// - Immediately evicts grace entries matching either the old or rotated refresh token on logout.
 pub struct SessionManager {
     identity: Arc<dyn IdentityClient>,
     grace_ttl: Duration,
-    state: Mutex<RefreshState>,
+    max_grace_entries: usize,
+    state: Arc<Mutex<RefreshState>>,
 }
 
 impl SessionManager {
     pub fn new(identity: Arc<dyn IdentityClient>, grace_ttl: Duration) -> Self {
+        Self::with_max_grace_entries(identity, grace_ttl, MAX_GRACE_ENTRIES)
+    }
+
+    pub(crate) fn with_max_grace_entries(
+        identity: Arc<dyn IdentityClient>,
+        grace_ttl: Duration,
+        max_grace_entries: usize,
+    ) -> Self {
         Self {
             identity,
             grace_ttl,
-            state: Mutex::new(RefreshState {
+            max_grace_entries,
+            state: Arc::new(Mutex::new(RefreshState {
                 inflight: HashMap::new(),
                 grace: HashMap::new(),
-            }),
+            })),
         }
     }
 
@@ -52,7 +66,7 @@ impl SessionManager {
     ) -> RefreshOutcome {
         let key = digest_key(refresh_token);
 
-        let existing_rx = {
+        let mut rx = {
             let mut guard = self.state.lock().await;
             let now = Instant::now();
             guard.grace.retain(|_, entry| entry.expires_at > now);
@@ -61,58 +75,98 @@ impl SessionManager {
                 return Ok(entry.tokens.clone());
             }
 
-            if let Some(rx) = guard.inflight.get(&key) {
-                Some(rx.clone())
+            if let Some(existing_rx) = guard.inflight.get(&key) {
+                existing_rx.clone()
             } else {
                 let (tx, rx) = watch::channel(None);
-                guard.inflight.insert(key, rx);
-                drop(guard);
+                guard.inflight.insert(key, rx.clone());
 
-                let outcome = self.identity.refresh(refresh_token, request_id).await;
+                let identity = Arc::clone(&self.identity);
+                let state = Arc::clone(&self.state);
+                let grace_ttl = self.grace_ttl;
+                let max_grace_entries = self.max_grace_entries;
+                let rt = refresh_token.to_string();
+                let req_id = request_id.to_string();
 
-                let mut guard = self.state.lock().await;
-                guard.inflight.remove(&key);
-                if let Ok(ref tokens) = outcome {
-                    if !self.grace_ttl.is_zero() {
-                        guard.grace.insert(
-                            key,
-                            GraceEntry {
-                                tokens: tokens.clone(),
-                                expires_at: Instant::now() + self.grace_ttl,
-                            },
-                        );
+                tokio::spawn(async move {
+                    let outcome = identity.refresh(&rt, &req_id).await;
+                    {
+                        let mut guard = state.lock().await;
+                        guard.inflight.remove(&key);
+                        if let Ok(ref tokens) = outcome {
+                            insert_grace_entry(
+                                &mut guard.grace,
+                                key,
+                                tokens.clone(),
+                                grace_ttl,
+                                max_grace_entries,
+                            );
+                        }
                     }
-                }
-                drop(guard);
+                    let _ = tx.send(Some(outcome));
+                });
 
-                let _ = tx.send(Some(outcome.clone()));
-                return outcome;
+                rx
             }
         };
 
-        if let Some(mut rx) = existing_rx {
-            loop {
-                if let Some(outcome) = rx.borrow().clone() {
-                    return outcome;
-                }
-                if rx.changed().await.is_err() {
-                    return Err(GatewayError::UnauthorizedClearCookie(
-                        "session refresh interrupted".to_string(),
-                    ));
-                }
+        loop {
+            if let Some(outcome) = rx.borrow().clone() {
+                return outcome;
+            }
+            if rx.changed().await.is_err() {
+                return Err(GatewayError::UnauthorizedClearCookie(
+                    "session refresh interrupted".to_string(),
+                ));
             }
         }
-
-        Err(GatewayError::Internal(
-            "unexpected single-flight state".to_string(),
-        ))
     }
 
     pub async fn evict(&self, refresh_token: &str) {
         let key = digest_key(refresh_token);
         let mut guard = self.state.lock().await;
-        guard.grace.remove(&key);
+        guard
+            .grace
+            .retain(|k, entry| *k != key && entry.tokens.refresh_token != refresh_token);
     }
+
+    #[cfg(test)]
+    pub(crate) async fn grace_len(&self) -> usize {
+        self.state.lock().await.grace.len()
+    }
+}
+
+fn insert_grace_entry(
+    grace: &mut HashMap<[u8; 32], GraceEntry>,
+    key: [u8; 32],
+    tokens: SessionTokens,
+    grace_ttl: Duration,
+    max_grace_entries: usize,
+) {
+    if grace_ttl.is_zero() || max_grace_entries == 0 {
+        return;
+    }
+    let now = Instant::now();
+    grace.retain(|_, entry| entry.expires_at > now);
+
+    while !grace.contains_key(&key) && grace.len() >= max_grace_entries {
+        let Some(oldest_key) = grace
+            .iter()
+            .min_by_key(|(_, entry)| entry.expires_at)
+            .map(|(k, _)| *k)
+        else {
+            break;
+        };
+        grace.remove(&oldest_key);
+    }
+
+    grace.insert(
+        key,
+        GraceEntry {
+            tokens,
+            expires_at: now + grace_ttl,
+        },
+    );
 }
 
 fn digest_key(token: &str) -> [u8; 32] {

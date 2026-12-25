@@ -309,3 +309,103 @@ async fn proactive_refresh_bearer_passthrough_and_health_aggregation() {
     assert_eq!(health.status, "degraded");
     assert!(!health.services.smiths);
 }
+
+#[tokio::test]
+async fn leader_cancellation_does_not_poison_followers_or_subsequent_refreshes() {
+    use super::session_manager::SessionManager;
+
+    let mut id = FakeIdentity::new();
+    id.delay_refresh = Duration::from_millis(60);
+    let identity = Arc::new(id);
+    let mgr = Arc::new(SessionManager::new(
+        Arc::clone(&identity) as Arc<dyn IdentityClient>,
+        Duration::from_secs(15),
+    ));
+
+    // Spawn leader and abort it mid-flight before identity.refresh finishes.
+    let leader_mgr = Arc::clone(&mgr);
+    let leader = tokio::spawn(async move {
+        leader_mgr
+            .refresh_single_flight("rt-cancel", "req-leader")
+            .await
+    });
+
+    // Give leader a moment to register inflight, then launch follower.
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    let follower_mgr = Arc::clone(&mgr);
+    let follower = tokio::spawn(async move {
+        follower_mgr
+            .refresh_single_flight("rt-cancel", "req-follower")
+            .await
+    });
+
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    leader.abort();
+    let _ = leader.await;
+
+    // Follower completes cleanly because upstream refresh ran in a detached task.
+    let tokens = follower.await.unwrap().unwrap();
+    assert_eq!(tokens.access_token, "fresh-jwt-1");
+    assert_eq!(tokens.refresh_token, "rt-rotated-1");
+    assert_eq!(identity.refresh_calls.load(Ordering::SeqCst), 1);
+
+    // Subsequent call hits grace cache rather than hanging on a stale inflight entry.
+    let cached = mgr
+        .refresh_single_flight("rt-cancel", "req-after")
+        .await
+        .unwrap();
+    assert_eq!(cached.access_token, "fresh-jwt-1");
+    assert_eq!(identity.refresh_calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn evict_by_rotated_refresh_token_invalidates_old_token_grace_entry() {
+    use super::session_manager::SessionManager;
+
+    let identity = Arc::new(FakeIdentity::new());
+    let mgr = SessionManager::new(
+        Arc::clone(&identity) as Arc<dyn IdentityClient>,
+        Duration::from_secs(15),
+    );
+
+    let rotated = mgr.refresh_single_flight("rt-old", "req-1").await.unwrap();
+    assert_eq!(rotated.refresh_token, "rt-rotated-1");
+    assert_eq!(identity.refresh_calls.load(Ordering::SeqCst), 1);
+
+    // Logout using the freshly rotated refresh token must also evict the old token's grace entry.
+    mgr.evict(&rotated.refresh_token).await;
+
+    let again = mgr.refresh_single_flight("rt-old", "req-2").await.unwrap();
+    assert_eq!(again.refresh_token, "rt-rotated-2");
+    assert_eq!(identity.refresh_calls.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn grace_cache_enforces_capacity_cap_by_evicting_earliest_expiring() {
+    use super::session_manager::SessionManager;
+
+    let identity = Arc::new(FakeIdentity::new());
+    let mgr = SessionManager::with_max_grace_entries(
+        Arc::clone(&identity) as Arc<dyn IdentityClient>,
+        Duration::from_secs(30),
+        2,
+    );
+
+    mgr.refresh_single_flight("rt-1", "req-1").await.unwrap();
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    mgr.refresh_single_flight("rt-2", "req-2").await.unwrap();
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    mgr.refresh_single_flight("rt-3", "req-3").await.unwrap();
+
+    assert_eq!(mgr.grace_len().await, 2);
+    assert_eq!(identity.refresh_calls.load(Ordering::SeqCst), 3);
+
+    // rt-2 and rt-3 still hit grace cache; rt-1 was evicted so it triggers a new refresh.
+    mgr.refresh_single_flight("rt-2", "req-4").await.unwrap();
+    mgr.refresh_single_flight("rt-3", "req-5").await.unwrap();
+    assert_eq!(identity.refresh_calls.load(Ordering::SeqCst), 3);
+
+    mgr.refresh_single_flight("rt-1", "req-6").await.unwrap();
+    assert_eq!(identity.refresh_calls.load(Ordering::SeqCst), 4);
+    assert_eq!(mgr.grace_len().await, 2);
+}

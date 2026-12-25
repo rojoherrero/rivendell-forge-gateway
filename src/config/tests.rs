@@ -1,11 +1,20 @@
 use std::collections::HashMap;
 use std::fs;
+use std::time::Duration;
 
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 
 use super::duration::parse_duration_str;
-use super::{decode_session_key, load_config_from};
+use super::{
+    decode_session_key, load_config_from, load_healthcheck_port_from, validate_config, AppConfig,
+};
+
+fn load_valid_config() -> AppConfig {
+    let mut env = HashMap::new();
+    env.insert("SESSION_KEY".to_string(), "ab".repeat(32));
+    load_config_from("config/default.yaml", None, |k| env.get(k).cloned()).unwrap()
+}
 
 #[test]
 fn loads_default_yaml_with_overlay_env_and_secret_file() {
@@ -27,6 +36,8 @@ fn loads_default_yaml_with_overlay_env_and_secret_file() {
     );
     env.insert("RATE_LIMIT_AUTH_PER_MINUTE".to_string(), "25".to_string());
     env.insert("TRUST_PROXY_HEADERS".to_string(), "true".to_string());
+    env.insert("JWT_ISSUER".to_string(), "custom-issuer".to_string());
+    env.insert("JWT_AUDIENCE".to_string(), "custom-aud".to_string());
     env.insert(
         "OTEL_EXPORTER_OTLP_ENDPOINT".to_string(),
         "http://otel-lgtm:4318".to_string(),
@@ -43,11 +54,145 @@ fn loads_default_yaml_with_overlay_env_and_secret_file() {
     assert!(cfg.server.trust_proxy_headers);
     assert!(cfg.session.cookie_secure);
     assert_eq!(cfg.rate_limit.auth_per_minute, 25);
+    assert_eq!(cfg.auth.issuer, "custom-issuer");
+    assert_eq!(cfg.auth.audience, "custom-aud");
     assert_eq!(cfg.session_key, raw_key);
     assert_eq!(
         cfg.observability.otlp_endpoint(),
         Some("http://otel-lgtm:4318")
     );
+    assert_eq!(
+        cfg.logging.tracing_filter_directive().unwrap(),
+        "rivendell_forge_gateway=info"
+    );
+}
+
+#[test]
+fn debug_and_display_redact_session_key() {
+    let cfg = load_valid_config();
+    let dbg = format!("{cfg:?}");
+    let disp = format!("{cfg}");
+
+    assert!(dbg.contains("[REDACTED]"));
+    assert!(!dbg.contains("171, 171, 171"));
+    assert!(disp.contains("session_key=[REDACTED]"));
+    assert!(!disp.contains("171"));
+}
+
+#[test]
+fn rejects_unknown_yaml_fields_including_legacy_jwt_issuer() {
+    let dir = tempfile::tempdir().unwrap();
+    let overlay_path = dir.path().join("bad-overlay.yaml");
+    fs::write(&overlay_path, "auth:\n  jwt_issuer: legacy\n").unwrap();
+
+    let mut env = HashMap::new();
+    env.insert("SESSION_KEY".to_string(), "ab".repeat(32));
+
+    let err = load_config_from(
+        "config/default.yaml",
+        Some(overlay_path.to_str().unwrap()),
+        |k| env.get(k).cloned(),
+    )
+    .unwrap_err();
+    assert!(format!("{err:#}").contains("unknown field"));
+}
+
+#[test]
+fn port_precedence_and_yaml_aware_healthcheck_port_without_session_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let overlay_path = dir.path().join("port-overlay.yaml");
+    fs::write(&overlay_path, "server:\n  port: 8095\n").unwrap();
+
+    // Base default without SESSION_KEY
+    assert_eq!(
+        load_healthcheck_port_from("config/default.yaml", None, |_| None).unwrap(),
+        8080
+    );
+    // Overlay port without SESSION_KEY
+    assert_eq!(
+        load_healthcheck_port_from(
+            "config/default.yaml",
+            Some(overlay_path.to_str().unwrap()),
+            |_| None
+        )
+        .unwrap(),
+        8095
+    );
+    // SERVER_PORT alias overrides YAML
+    assert_eq!(
+        load_healthcheck_port_from(
+            "config/default.yaml",
+            Some(overlay_path.to_str().unwrap()),
+            |k| (k == "SERVER_PORT").then(|| "8096".to_string())
+        )
+        .unwrap(),
+        8096
+    );
+    // PORT takes precedence over SERVER_PORT
+    let mut env = HashMap::new();
+    env.insert("PORT".to_string(), "8097".to_string());
+    env.insert("SERVER_PORT".to_string(), "8096".to_string());
+    assert_eq!(
+        load_healthcheck_port_from(
+            "config/default.yaml",
+            Some(overlay_path.to_str().unwrap()),
+            |k| env.get(k).cloned()
+        )
+        .unwrap(),
+        8097
+    );
+    // Full load_config_from also respects PORT > SERVER_PORT
+    env.insert("SESSION_KEY".to_string(), "ab".repeat(32));
+    let cfg = load_config_from("config/default.yaml", None, |k| env.get(k).cloned()).unwrap();
+    assert_eq!(cfg.server.port, 8097);
+}
+
+#[test]
+fn validates_zero_durations_empty_auth_claims_and_sampler() {
+    let base = load_valid_config();
+    assert!(validate_config(&base).is_ok());
+
+    let mut bad = base.clone();
+    bad.server.shutdown_timeout = Duration::ZERO;
+    assert!(validate_config(&bad).is_err());
+
+    let mut bad = base.clone();
+    bad.proxy.request_timeout = Duration::ZERO;
+    assert!(validate_config(&bad).is_err());
+
+    let mut bad = base.clone();
+    bad.auth.jwks_cache_ttl = Duration::ZERO;
+    assert!(validate_config(&bad).is_err());
+
+    let mut bad = base.clone();
+    bad.auth.jwks_min_refresh_interval = Duration::ZERO;
+    assert!(validate_config(&bad).is_err());
+
+    let mut bad = base.clone();
+    bad.auth.jwks_http_timeout = Duration::ZERO;
+    assert!(validate_config(&bad).is_err());
+
+    let mut bad = base.clone();
+    bad.session.cookie_max_age = Duration::ZERO;
+    assert!(validate_config(&bad).is_err());
+
+    let mut bad = base.clone();
+    bad.health.probe_timeout = Duration::ZERO;
+    assert!(validate_config(&bad).is_err());
+
+    let mut bad = base.clone();
+    bad.auth.issuer = "   ".into();
+    assert!(validate_config(&bad).is_err());
+
+    let mut bad = base.clone();
+    bad.auth.audience = "".into();
+    assert!(validate_config(&bad).is_err());
+
+    // Invalid sampler rejected even when otlp_endpoint is empty
+    let mut bad = base.clone();
+    bad.observability.otlp_endpoint = "".into();
+    bad.observability.sampler = "bogus_sampler".into();
+    assert!(validate_config(&bad).is_err());
 }
 
 #[test]

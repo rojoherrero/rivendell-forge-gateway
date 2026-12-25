@@ -1,11 +1,13 @@
 use std::net::SocketAddr;
 
 use axum::body::to_bytes;
+use axum::extract::rejection::JsonRejection;
 use axum::extract::{ConnectInfo, Request, State};
 use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json};
 use http::header::{AUTHORIZATION, ORIGIN, SET_COOKIE};
 use http::{HeaderMap, HeaderValue, StatusCode};
+use http_body_util::LengthLimitError;
 use serde::{Deserialize, Serialize};
 
 use crate::adapter::proxy::ForwardRequest;
@@ -55,7 +57,7 @@ pub async fn bff_login(
     Extension(RequestId(req_id)): Extension<RequestId>,
     connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
     headers: HeaderMap,
-    Json(payload): Json<LoginRequest>,
+    payload: Result<Json<LoginRequest>, JsonRejection>,
 ) -> Response {
     let peer = connect_info.map(|Extension(ci)| ci.0);
     if let Err(err) = check_auth_rate_limit(&state, &headers, peer) {
@@ -64,6 +66,19 @@ pub async fn bff_login(
     if let Err(err) = check_csrf(&state, &headers) {
         return error_response(err, &req_id, &state.session_cfg);
     }
+    let Json(payload) = match payload {
+        Ok(json) => json,
+        Err(rejection) => {
+            return error_response(
+                GatewayError::BadRequest(format!(
+                    "invalid login request payload: {}",
+                    rejection.body_text()
+                )),
+                &req_id,
+                &state.session_cfg,
+            );
+        }
+    };
     if payload.email.trim().is_empty() || payload.password.is_empty() {
         return error_response(
             GatewayError::BadRequest("email and password are required".into()),
@@ -180,12 +195,13 @@ pub async fn proxy_fallback(
 
     let body_bytes = match to_bytes(req.into_body(), state.proxy.max_body_bytes()).await {
         Ok(bytes) => bytes,
-        Err(_) => {
-            return error_response(
-                GatewayError::PayloadTooLarge("request body exceeds gateway size limit".into()),
-                &req_id,
-                &state.session_cfg,
-            );
+        Err(err) => {
+            let gw_err = if is_body_limit_error(err) {
+                GatewayError::PayloadTooLarge("request body exceeds gateway size limit".into())
+            } else {
+                GatewayError::BadRequest("failed to read request body".into())
+            };
+            return error_response(gw_err, &req_id, &state.session_cfg);
         }
     };
 
@@ -211,6 +227,21 @@ pub async fn proxy_fallback(
         }
         Err(err) => error_response(err, &req_id, &state.session_cfg),
     }
+}
+
+fn is_body_limit_error(err: axum::Error) -> bool {
+    let inner = err.into_inner();
+    if inner.is::<LengthLimitError>() {
+        return true;
+    }
+    let mut source = inner.source();
+    while let Some(cause) = source {
+        if cause.is::<LengthLimitError>() {
+            return true;
+        }
+        source = cause.source();
+    }
+    false
 }
 
 fn attach_session_cookie(resp: &mut Response, state: &AppState, sealed: &str) {
@@ -265,7 +296,7 @@ fn check_auth_rate_limit(
     }
 }
 
-fn resolve_client_ip(
+pub(super) fn resolve_client_ip(
     headers: &HeaderMap,
     peer: Option<SocketAddr>,
     trust_proxy_headers: bool,
@@ -274,9 +305,7 @@ fn resolve_client_ip(
         if let Some(xff) = headers
             .get("x-forwarded-for")
             .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.split(',').next())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
+            .and_then(|s| s.rsplit(',').map(str::trim).find(|part| !part.is_empty()))
         {
             return xff.to_string();
         }

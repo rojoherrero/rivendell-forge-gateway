@@ -19,3 +19,24 @@ Chronological record of completed slices, refactors, verification results, and m
 - **Tests & Coverage (`make coverage`):** **19/19** tests passing in `0.08s`; **86.74%** pure production line coverage; `cargo fmt --check` & `cargo clippy --all-targets -- -D warnings` clean; max source file **286 LOC**.
 - **Runtime Footprint:** **7.58 MB** OCI image, **3.2 MB** live RSS RAM.
 - **Live Full-Stack E2E:** Verified fail-fast `401` on protected `/v1/*`, `HttpOnly` AEAD cookie login/session/logout, CSRF `403`/`201`, direct Bearer passthrough (zero CSRF friction), MFE streaming & caching headers, `429` rate limiting, `/bff/health`, OpenBao `0400` `session_key` isolation, Grafana Tempo root traces (`0` `/healthz`/`/readyz` spans), and clean default no-op mode.
+
+---
+
+## 2026-12-25 — Slice 10 (Wave 1): Code Quality, Security & Platform Parity Hardening
+
+### Summary of Changes
+- **Concurrency & Security Hardening (H1–H3):**
+  - `SessionManager` (`src/app/session_manager.rs`): detached `tokio::spawn` for single-flight upstream refresh (preventing leader cancellation from leaking inflight state or poisoning followers), bounded grace cache (`MAX_GRACE_ENTRIES = 10_000` with earliest-expiry eviction), and dual-key logout eviction (`old_rt` digest or rotated `entry.tokens.refresh_token`).
+  - `TokenBucketRateLimiter` (`src/adapter/ratelimit/mod.rs`) & `resolve_client_ip` (`src/adapter/http/handlers.rs`): idle eviction + shared `"__overflow__"` bucket bounding map size to `MAX_TRACKED_KEYS + 1`, and rightmost `X-Forwarded-For` parsing when `trust_proxy_headers: true`.
+  - `JwksKeyStore` (`src/adapter/jwks/cache.rs`): rejected revoked `kid`s immediately after successful TTL refresh (fallback only on failed refresh), serialized refreshes under `tokio::sync::Mutex<()>` with double-checked re-read, and added `last_attempt` throttling across `get_key` and `try_refresh_after_signature_mismatch`.
+- **Config ADR 0011 Parity, Secret Redaction & Graceful Shutdown:**
+  - Replaced `#[derive(Debug)]` on `AppConfig` with redacted `Debug` and `Display` (`[REDACTED]` for `session_key`), removed dead `tower_http` tracing directive, renamed `auth.jwt_issuer`/`auth.jwt_audience` to `auth.issuer`/`auth.audience` with `JWT_ISSUER`/`JWT_AUDIENCE` env overrides, added `PORT` (with `SERVER_PORT` alias), added YAML-aware `load_healthcheck_port()` without requiring `SESSION_KEY_FILE`, completed `validate_config` (positive durations, non-empty `issuer`/`audience`, valid OTel `sampler`), and enforced `server.shutdown_timeout` in `src/main.rs`.
+- **HTTP/Proxy Hygiene, OTel `CLIENT` Span Hierarchy & Cleanup:**
+  - Enabled `strip_cookies: true` on `Web` (`/`) and `Mf*` (`/mf/*`) routes; stripped dynamic `Connection:`-nominated hop-by-hop headers in both proxy request and response directions.
+  - Updated `bff_login` to use `Result<Json<LoginRequest>, JsonRejection>` so rate-limiting and CSRF checks run before JSON parsing and malformed payloads return uniform `400` JSON; distinguished `LengthLimitError` (`413`) from aborted body reads (`400`) in `proxy_fallback`.
+  - Moved `inject_current_http_headers` inside `.instrument(span)` in `HttpReverseProxy::forward` and `HttpIdentityClient` methods and recorded `http.response.status_code` + error status on `CLIENT` spans.
+  - Moved `tower` to `[dev-dependencies]`, moved `http-body-util` to `[dependencies]`, refactored `DailyFileWriter` to single-lock rollover + write with clock injection, and updated `README.md:11` (`Slice 14 Android App`).
+
+### Metrics & Verification
+- **Tests & Quality Gates:** **35/35** tests passing (`cargo test`), `cargo fmt --check` clean, `cargo clippy --all-targets -- -D warnings` clean (0 warnings), max non-test source file **315 LOC** (≤ 350 LOC ceiling), zero forbidden imports in `domain/` & `app/`, pure-Rust TLS (zero OpenSSL).
+- **Coverage & OCI Build:** `make coverage` (now with `cargo llvm-cov clean --workspace`) **87.7%** pure prod lines (up from 86.7%); `make build-image` **7.61 MB** `distroless/static-debian12:nonroot` OCI image.

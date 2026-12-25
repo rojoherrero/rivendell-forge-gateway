@@ -1,11 +1,14 @@
+use std::collections::HashSet;
 use std::time::Duration;
 
 use axum::body::Body;
 use axum::response::Response;
 use futures::TryStreamExt;
-use http::header::{AUTHORIZATION, COOKIE, HOST};
+use http::header::{AUTHORIZATION, CONNECTION, COOKIE, HOST};
 use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
+use opentelemetry::trace::Status;
 use tracing::Instrument;
+use tracing_opentelemetry::OpenTelemetrySpanExt;
 
 use crate::config::UpstreamsConfig;
 use crate::domain::errors::GatewayError;
@@ -88,10 +91,11 @@ impl HttpReverseProxy {
 
     pub async fn forward(&self, req: ForwardRequest<'_>) -> Result<Response, GatewayError> {
         let url = self.target_url(req.decision, req.path, req.query);
+        let dynamic_req_hop = collect_connection_headers(req.incoming_headers);
         let mut out_headers = HeaderMap::new();
 
         for (name, value) in req.incoming_headers {
-            if is_hop_by_hop(name) || *name == HOST {
+            if is_hop_by_hop(name, &dynamic_req_hop) || *name == HOST {
                 continue;
             }
             if req.decision.strip_cookies && *name == COOKIE {
@@ -113,39 +117,56 @@ impl HttpReverseProxy {
             out_headers.insert("x-request-id", req_id);
         }
 
-        // Propagate W3C traceparent/tracestate from the gateway's active SERVER span.
-        inject_current_http_headers(&mut out_headers);
-
         let span = tracing::info_span!(
             "http.client.proxy",
             otel.name = %format!("{} {}", req.method, req.path),
             otel.kind = "client",
             http.request.method = %req.method,
             url.full = %url,
+            http.response.status_code = tracing::field::Empty,
+            otel.status_code = tracing::field::Empty,
         );
 
-        let upstream_resp = self
-            .client
-            .request(req.method, &url)
-            .headers(out_headers)
-            .body(req.body_bytes)
-            .send()
-            .instrument(span)
-            .await
-            .map_err(|err| {
-                if err.is_timeout() {
+        let upstream_resp = async {
+            // Propagate W3C traceparent/tracestate from this active CLIENT span.
+            inject_current_http_headers(&mut out_headers);
+            self.client
+                .request(req.method, &url)
+                .headers(out_headers)
+                .body(req.body_bytes)
+                .send()
+                .await
+        }
+        .instrument(span.clone())
+        .await;
+
+        let upstream_resp = match upstream_resp {
+            Ok(resp) => resp,
+            Err(err) => {
+                let gw_err = if err.is_timeout() {
                     GatewayError::GatewayTimeout("upstream service timed out".to_string())
                 } else {
                     GatewayError::BadGateway("upstream service unavailable".to_string())
-                }
-            })?;
+                };
+                span.record("otel.status_code", "ERROR");
+                span.set_status(Status::error(gw_err.to_string()));
+                return Err(gw_err);
+            }
+        };
 
         let status = StatusCode::from_u16(upstream_resp.status().as_u16())
             .unwrap_or(StatusCode::BAD_GATEWAY);
+        span.record("http.response.status_code", i64::from(status.as_u16()));
+        if status.is_server_error() {
+            span.record("otel.status_code", "ERROR");
+            span.set_status(Status::error(format!("HTTP {}", status.as_u16())));
+        }
+
+        let dynamic_resp_hop = collect_connection_headers(upstream_resp.headers());
         let mut builder = Response::builder().status(status);
         if let Some(headers) = builder.headers_mut() {
             for (name, value) in upstream_resp.headers() {
-                if is_hop_by_hop(name) {
+                if is_hop_by_hop(name, &dynamic_resp_hop) {
                     continue;
                 }
                 headers.append(name.clone(), value.clone());
@@ -159,7 +180,19 @@ impl HttpReverseProxy {
     }
 }
 
-fn is_hop_by_hop(name: &HeaderName) -> bool {
+fn collect_connection_headers(headers: &HeaderMap) -> HashSet<String> {
+    let mut nominated = HashSet::new();
+    for value in headers.get_all(CONNECTION) {
+        if let Ok(raw) = value.to_str() {
+            for token in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                nominated.insert(token.to_ascii_lowercase());
+            }
+        }
+    }
+    nominated
+}
+
+fn is_hop_by_hop(name: &HeaderName, dynamic_hop: &HashSet<String>) -> bool {
     matches!(
         name.as_str(),
         "connection"
@@ -170,5 +203,5 @@ fn is_hop_by_hop(name: &HeaderName) -> bool {
             | "trailer"
             | "transfer-encoding"
             | "upgrade"
-    )
+    ) || dynamic_hop.contains(name.as_str())
 }

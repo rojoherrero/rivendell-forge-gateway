@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 use jsonwebtoken::DecodingKey;
 use opentelemetry::trace::Status;
 use serde::Deserialize;
-use tokio::sync::RwLock;
+use tokio::sync::{Mutex, RwLock};
 use tracing::Instrument;
 use tracing_opentelemetry::OpenTelemetrySpanExt;
 
@@ -28,6 +28,7 @@ struct JwkEntry {
 struct KeyCache {
     keys: HashMap<String, DecodingKey>,
     last_fetched: Option<Instant>,
+    last_attempt: Option<Instant>,
 }
 
 pub(super) struct JwksKeyStore {
@@ -36,6 +37,7 @@ pub(super) struct JwksKeyStore {
     cache_ttl: Duration,
     min_refresh_interval: Duration,
     cache: RwLock<KeyCache>,
+    refresh_lock: Mutex<()>,
 }
 
 impl JwksKeyStore {
@@ -54,7 +56,9 @@ impl JwksKeyStore {
             cache: RwLock::new(KeyCache {
                 keys: HashMap::new(),
                 last_fetched: None,
+                last_attempt: None,
             }),
+            refresh_lock: Mutex::new(()),
         })
     }
 
@@ -67,6 +71,7 @@ impl JwksKeyStore {
                 .map_err(|e| GatewayError::Internal(format!("invalid static ed25519 key: {e}")))?;
             keys.insert(kid, dk);
         }
+        let now = Instant::now();
         Ok(Self {
             jwks_url: None,
             http_client: reqwest::Client::new(),
@@ -74,12 +79,19 @@ impl JwksKeyStore {
             min_refresh_interval: Duration::from_secs(3600),
             cache: RwLock::new(KeyCache {
                 keys,
-                last_fetched: Some(Instant::now()),
+                last_fetched: Some(now),
+                last_attempt: Some(now),
             }),
+            refresh_lock: Mutex::new(()),
         })
     }
 
     pub(super) async fn refresh(&self) -> Result<(), GatewayError> {
+        let _guard = self.refresh_lock.lock().await;
+        self.fetch_and_update().await
+    }
+
+    async fn fetch_and_update(&self) -> Result<(), GatewayError> {
         let Some(ref url) = self.jwks_url else {
             return Ok(());
         };
@@ -93,6 +105,25 @@ impl JwksKeyStore {
             otel.status_code = tracing::field::Empty,
         );
 
+        let result = self.fetch_remote_jwks(url, &span).await;
+        let now = Instant::now();
+        let mut guard = self.cache.write().await;
+        guard.last_attempt = Some(now);
+        match result {
+            Ok(parsed) => {
+                guard.keys = parsed;
+                guard.last_fetched = Some(now);
+                Ok(())
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    async fn fetch_remote_jwks(
+        &self,
+        url: &str,
+        span: &tracing::Span,
+    ) -> Result<HashMap<String, DecodingKey>, GatewayError> {
         let resp = async {
             let mut headers = http::HeaderMap::new();
             inject_current_http_headers(&mut headers);
@@ -124,50 +155,77 @@ impl JwksKeyStore {
             return Err(GatewayError::ServiceUnavailable(msg));
         }
 
-        let doc: JwksDocument = resp
-            .json()
-            .await
-            .map_err(|e| GatewayError::ServiceUnavailable(format!("parse jwks json: {e}")))?;
+        let doc: JwksDocument = resp.json().await.map_err(|e| {
+            let msg = format!("parse jwks json: {e}");
+            span.record("otel.status_code", "ERROR");
+            span.set_status(Status::error(msg.clone()));
+            GatewayError::ServiceUnavailable(msg)
+        })?;
 
-        let parsed = parse_jwks_entries(doc.keys);
-        let mut guard = self.cache.write().await;
-        guard.keys = parsed;
-        guard.last_fetched = Some(Instant::now());
-        Ok(())
+        Ok(parse_jwks_entries(doc.keys))
+    }
+
+    fn is_expired(&self, cache: &KeyCache) -> bool {
+        cache
+            .last_fetched
+            .is_none_or(|t| t.elapsed() >= self.cache_ttl)
+    }
+
+    fn can_attempt_refresh(&self, cache: &KeyCache) -> bool {
+        cache
+            .last_attempt
+            .is_none_or(|t| t.elapsed() >= self.min_refresh_interval)
     }
 
     pub(super) async fn get_key(&self, kid: &str) -> Result<Option<DecodingKey>, GatewayError> {
-        let (found, needs_refresh, can_refresh) = {
+        let (found, expired, can_attempt) = {
             let guard = self.cache.read().await;
-            let found = guard.keys.get(kid).cloned();
-            let expired = guard
-                .last_fetched
-                .is_none_or(|t| t.elapsed() >= self.cache_ttl);
-            let can_refresh = guard
-                .last_fetched
-                .is_none_or(|t| t.elapsed() >= self.min_refresh_interval);
-            (found, expired, can_refresh)
+            (
+                guard.keys.get(kid).cloned(),
+                self.is_expired(&guard),
+                self.can_attempt_refresh(&guard),
+            )
         };
 
         if let Some(key) = found {
-            if !needs_refresh || self.jwks_url.is_none() {
+            if !expired || self.jwks_url.is_none() || !can_attempt {
                 return Ok(Some(key));
             }
-            if let Err(err) = self.refresh().await {
+            let _refresh_guard = self.refresh_lock.lock().await;
+            {
+                let guard = self.cache.read().await;
+                if !self.is_expired(&guard) {
+                    return Ok(guard.keys.get(kid).cloned());
+                }
+                if !self.can_attempt_refresh(&guard) {
+                    return Ok(guard.keys.get(kid).cloned().or(Some(key)));
+                }
+            }
+            if let Err(err) = self.fetch_and_update().await {
                 tracing::warn!(error = %err, "failed to refresh expired jwks; using cached key");
                 return Ok(Some(key));
             }
             let guard = self.cache.read().await;
-            return Ok(guard.keys.get(kid).cloned().or(Some(key)));
-        }
-
-        if self.jwks_url.is_some() && can_refresh {
-            self.refresh().await?;
-            let guard = self.cache.read().await;
             return Ok(guard.keys.get(kid).cloned());
         }
 
-        Ok(None)
+        if self.jwks_url.is_none() || !can_attempt {
+            return Ok(None);
+        }
+
+        let _refresh_guard = self.refresh_lock.lock().await;
+        {
+            let guard = self.cache.read().await;
+            if let Some(key) = guard.keys.get(kid).cloned() {
+                return Ok(Some(key));
+            }
+            if !self.can_attempt_refresh(&guard) {
+                return Ok(None);
+            }
+        }
+        self.fetch_and_update().await?;
+        let guard = self.cache.read().await;
+        Ok(guard.keys.get(kid).cloned())
     }
 
     pub(super) async fn try_refresh_after_signature_mismatch(
@@ -175,16 +233,28 @@ impl JwksKeyStore {
         kid: &str,
     ) -> Option<DecodingKey> {
         self.jwks_url.as_ref()?;
-        let can_refresh = {
+        {
             let guard = self.cache.read().await;
-            guard
-                .last_fetched
-                .is_none_or(|t| t.elapsed() >= self.min_refresh_interval)
-        };
-        if !can_refresh {
-            return None;
+            if !self.can_attempt_refresh(&guard) {
+                return None;
+            }
         }
-        if let Err(err) = self.refresh().await {
+
+        let _refresh_guard = self.refresh_lock.lock().await;
+        {
+            let guard = self.cache.read().await;
+            if !self.can_attempt_refresh(&guard) {
+                let recently_fetched = guard
+                    .last_fetched
+                    .is_some_and(|t| t.elapsed() < self.min_refresh_interval);
+                return if recently_fetched {
+                    guard.keys.get(kid).cloned()
+                } else {
+                    None
+                };
+            }
+        }
+        if let Err(err) = self.fetch_and_update().await {
             tracing::warn!(%kid, error = %err, "failed to refresh jwks after signature mismatch");
             return None;
         }

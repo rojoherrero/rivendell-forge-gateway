@@ -530,3 +530,366 @@ async fn enforces_rate_limit_on_public_auth_endpoints() {
     assert!(throttled.headers().contains_key("retry-after"));
     assert_eq!(body_json(throttled).await["code"], "rate_limited");
 }
+
+#[test]
+fn resolve_client_ip_uses_rightmost_xff_when_trusted_and_peer_otherwise() {
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+
+    use super::handlers::resolve_client_ip;
+
+    let peer = Some(SocketAddr::new(
+        IpAddr::V4(Ipv4Addr::new(10, 0, 0, 5)),
+        4321,
+    ));
+
+    let mut headers = HeaderMap::new();
+    headers.insert("x-forwarded-for", "1.2.3.4, 203.0.113.9".parse().unwrap());
+    assert_eq!(resolve_client_ip(&headers, peer, true), "203.0.113.9");
+    assert_eq!(resolve_client_ip(&headers, peer, false), "10.0.0.5");
+
+    let mut trailing = HeaderMap::new();
+    trailing.insert(
+        "x-forwarded-for",
+        "spoofed, 198.51.100.7, ".parse().unwrap(),
+    );
+    assert_eq!(resolve_client_ip(&trailing, peer, true), "198.51.100.7");
+
+    let mut blank = HeaderMap::new();
+    blank.insert("x-forwarded-for", " , ".parse().unwrap());
+    assert_eq!(resolve_client_ip(&blank, peer, true), "10.0.0.5");
+}
+
+#[tokio::test]
+async fn bff_login_enforces_rate_limit_and_csrf_before_json_parsing_and_returns_uniform_400() {
+    let (router, _, _) = setup_gateway_and_upstreams(2).await;
+
+    // 1. Malformed JSON without CSRF -> 403 CSRF rejected (not Axum plain-text 400).
+    let resp = router
+        .clone()
+        .oneshot(
+            Request::post("/bff/auth/login")
+                .header(CONTENT_TYPE, "application/json")
+                .header("x-forwarded-for", "198.51.100.55")
+                .body(Body::from("{not-valid-json"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    assert_eq!(body_json(resp).await["code"], "csrf_rejected");
+
+    // 2. Malformed JSON with CSRF -> uniform 400 JSON {code, message, request_id}.
+    let resp = router
+        .clone()
+        .oneshot(
+            Request::post("/bff/auth/login")
+                .header(CONTENT_TYPE, "application/json")
+                .header("X-Forge-CSRF", "1")
+                .header("x-forwarded-for", "198.51.100.55")
+                .body(Body::from("{not-valid-json"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    let body = body_json(resp).await;
+    assert_eq!(body["code"], "bad_request");
+    assert!(body["request_id"].is_string());
+
+    // 3. Third malformed request from same IP -> 429 rate limited (rate limit runs before JSON parse).
+    let resp = router
+        .clone()
+        .oneshot(
+            Request::post("/bff/auth/login")
+                .header(CONTENT_TYPE, "application/json")
+                .header("x-forwarded-for", "198.51.100.55")
+                .body(Body::from("{not-valid-json"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(body_json(resp).await["code"], "rate_limited");
+}
+
+#[tokio::test]
+async fn proxy_strips_cookies_on_web_and_mfe_strips_dynamic_connection_headers_and_maps_body_and_upstream_errors(
+) {
+    use http::header::CONNECTION;
+
+    let echo_app = Router::new()
+        .route(
+            "/entry.js",
+            get(|headers: HeaderMap| async move {
+                let has_cookie = headers.contains_key(COOKIE);
+                let has_custom_hop = headers.contains_key("x-custom-hop");
+                let has_regular = headers.contains_key("x-keep-me");
+                (
+                    StatusCode::OK,
+                    [
+                        (CONNECTION, "x-resp-hop"),
+                        (
+                            http::HeaderName::from_static("x-resp-hop"),
+                            "must-be-stripped",
+                        ),
+                        (http::HeaderName::from_static("x-resp-keep"), "preserved"),
+                    ],
+                    Json(json!({
+                        "has_cookie": has_cookie,
+                        "has_custom_hop": has_custom_hop,
+                        "has_regular": has_regular
+                    })),
+                )
+            }),
+        )
+        .route(
+            "/slow",
+            get(|| async {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                StatusCode::OK
+            }),
+        )
+        .fallback(|headers: HeaderMap| async move {
+            Json(json!({ "has_cookie": headers.contains_key(COOKIE) }))
+        });
+
+    let echo_url = spawn_mock_server(echo_app).await;
+    let dead_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dead_url = format!("http://{}", dead_listener.local_addr().unwrap());
+    drop(dead_listener);
+
+    let upstreams = UpstreamsConfig {
+        identity: dead_url.clone(),
+        smiths: dead_url.clone(),
+        materials: dead_url.clone(),
+        commissions: dead_url,
+        web: echo_url.clone(),
+        mf_inventory: echo_url.clone(),
+        mf_workforce: echo_url.clone(),
+        mf_commerce: echo_url,
+    };
+
+    let verifier = Arc::new(
+        JwksTokenVerifier::from_static_keys(
+            "rivendell-forge-identity".into(),
+            "rivendell-forge".into(),
+            vec![],
+        )
+        .unwrap(),
+    );
+    let cipher = Arc::new(AesGcmSessionCipher::new([7u8; 32]));
+    let id_client = Arc::new(
+        HttpIdentityClient::new(upstreams.identity.clone(), Duration::from_millis(100)).unwrap(),
+    );
+    let prober =
+        Arc::new(HttpHealthProber::new(upstreams.clone(), Duration::from_millis(100)).unwrap());
+    let bff = Arc::new(BffService::new(
+        cipher,
+        verifier,
+        id_client,
+        prober,
+        Duration::from_secs(30),
+        Duration::from_secs(15),
+    ));
+    // Small max_body_bytes (16 bytes) and short request_timeout (100ms) for testing 413 & 504.
+    let proxy = HttpReverseProxy::new(upstreams, Duration::from_millis(100), 16).unwrap();
+    let rate_limiter = Arc::new(TokenBucketRateLimiter::new(100, 100));
+
+    let router = build_router(AppState {
+        bff,
+        proxy,
+        rate_limiter,
+        session_cfg: SessionConfig {
+            cookie_name: "forge_session".into(),
+            cookie_secure: false,
+            cookie_max_age: Duration::from_secs(3600),
+            refresh_skew: Duration::from_secs(30),
+            refresh_grace_ttl: Duration::from_secs(15),
+        },
+        csrf_cfg: CsrfConfig {
+            header_name: "X-Forge-CSRF".into(),
+            header_value: "1".into(),
+            allowed_origins: vec!["http://localhost:8080".into()],
+        },
+        trust_proxy_headers: true,
+    });
+
+    // 1. MFE route strips Cookie + dynamic Connection-nominated hop-by-hop headers in both directions.
+    let resp = router
+        .clone()
+        .oneshot(
+            Request::get("/mf/commerce/entry.js")
+                .header(COOKIE, "forge_session=v1.secret")
+                .header(CONNECTION, "x-custom-hop, keep-alive")
+                .header("x-custom-hop", "drop-me")
+                .header("x-keep-me", "ok")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(resp.headers().get("x-resp-hop").is_none());
+    assert_eq!(resp.headers().get("x-resp-keep").unwrap(), "preserved");
+    let body = body_json(resp).await;
+    assert_eq!(body["has_cookie"], false);
+    assert_eq!(body["has_custom_hop"], false);
+    assert_eq!(body["has_regular"], true);
+
+    // 2. Web SPA fallback route strips Cookie.
+    let resp = router
+        .clone()
+        .oneshot(
+            Request::get("/dashboard")
+                .header(COOKIE, "forge_session=v1.secret")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(body_json(resp).await["has_cookie"], false);
+
+    // 3. Oversized body returns 413 Payload Too Large.
+    let resp = router
+        .clone()
+        .oneshot(
+            Request::post("/dashboard")
+                .body(Body::from("0123456789abcdef-too-big"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(body_json(resp).await["code"], "payload_too_large");
+
+    // 4. Abruptly failing body stream returns 400 Bad Request (NOT 413).
+    let failing_stream = futures::stream::once(async {
+        Err::<bytes::Bytes, std::io::Error>(std::io::Error::new(
+            std::io::ErrorKind::ConnectionReset,
+            "client disconnected",
+        ))
+    });
+    let resp = router
+        .clone()
+        .oneshot(
+            Request::post("/dashboard")
+                .body(Body::from_stream(failing_stream))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(body_json(resp).await["code"], "bad_request");
+
+    // 5. Unreachable upstream maps to 502 Bad Gateway.
+    let resp = router
+        .clone()
+        .oneshot(Request::get("/health/smiths").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
+    assert_eq!(body_json(resp).await["code"], "bad_gateway");
+
+    // 6. Slow upstream exceeding proxy.request_timeout maps to 504 Gateway Timeout.
+    let resp = router
+        .clone()
+        .oneshot(Request::get("/slow").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::GATEWAY_TIMEOUT);
+    assert_eq!(body_json(resp).await["code"], "gateway_timeout");
+}
+
+#[tokio::test]
+async fn proxy_injects_client_span_traceparent_as_child_of_server_span() {
+    use opentelemetry::trace::TracerProvider;
+    use opentelemetry_sdk::propagation::TraceContextPropagator;
+    use opentelemetry_sdk::trace::{InMemorySpanExporter, SdkTracerProvider};
+    use tracing::instrument::WithSubscriber;
+    use tracing::Instrument;
+    use tracing_subscriber::layer::SubscriberExt;
+
+    opentelemetry::global::set_text_map_propagator(TraceContextPropagator::new());
+    let exporter = InMemorySpanExporter::default();
+    let provider = SdkTracerProvider::builder()
+        .with_simple_exporter(exporter.clone())
+        .build();
+    let tracer = provider.tracer("gateway-proxy-span-test");
+    let subscriber = tracing_subscriber::Registry::default()
+        .with(tracing_opentelemetry::layer().with_tracer(tracer));
+
+    let received_traceparent = Arc::new(tokio::sync::Mutex::new(None::<String>));
+    let tp_clone = Arc::clone(&received_traceparent);
+    let upstream_app = Router::new().route(
+        "/ping",
+        get(move |headers: HeaderMap| {
+            let tp = Arc::clone(&tp_clone);
+            async move {
+                *tp.lock().await = headers
+                    .get("traceparent")
+                    .and_then(|v| v.to_str().ok())
+                    .map(ToString::to_string);
+                StatusCode::OK
+            }
+        }),
+    );
+    let upstream_url = spawn_mock_server(upstream_app).await;
+    let upstreams = UpstreamsConfig {
+        identity: upstream_url.clone(),
+        smiths: upstream_url.clone(),
+        materials: upstream_url.clone(),
+        commissions: upstream_url.clone(),
+        web: upstream_url.clone(),
+        mf_inventory: upstream_url.clone(),
+        mf_workforce: upstream_url.clone(),
+        mf_commerce: upstream_url,
+    };
+    let proxy = HttpReverseProxy::new(upstreams, Duration::from_secs(5), 1024).unwrap();
+
+    let resp = async {
+        let root_span = tracing::info_span!("http.server.request", otel.kind = "server");
+        let decision = crate::domain::policy::classify_route("/ping");
+        let headers = HeaderMap::new();
+        proxy
+            .forward(crate::adapter::proxy::ForwardRequest {
+                decision: &decision,
+                method: http::Method::GET,
+                path: "/ping",
+                query: None,
+                incoming_headers: &headers,
+                body_bytes: bytes::Bytes::new(),
+                request_id: "req-trace",
+                resolved_bearer: None,
+            })
+            .instrument(root_span)
+            .await
+            .unwrap()
+    }
+    .with_subscriber(subscriber)
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    let spans = exporter.get_finished_spans().unwrap();
+    let client_span = spans
+        .iter()
+        .find(|s| s.name == "GET /ping")
+        .expect("expected http.client.proxy span");
+    let server_span = spans
+        .iter()
+        .find(|s| s.name == "http.server.request")
+        .expect("expected http.server.request span");
+
+    // Client span must be a child of server span.
+    assert_eq!(
+        client_span.parent_span_id,
+        server_span.span_context.span_id()
+    );
+    // Outbound traceparent must carry the CLIENT span's span_id, not the SERVER span's.
+    let tp = received_traceparent.lock().await.clone().unwrap();
+    let client_span_hex = client_span.span_context.span_id().to_string();
+    assert!(
+        tp.contains(&client_span_hex),
+        "traceparent {tp} should reference client span_id {client_span_hex}"
+    );
+}

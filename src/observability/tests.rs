@@ -108,6 +108,35 @@ fn daily_file_writer_and_otel_json_formatter() {
     assert!(updated.contains("\"span_id\""));
 }
 
+#[test]
+fn daily_file_writer_rolls_over_when_utc_date_advances() {
+    use chrono::NaiveDate;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::Arc;
+
+    let dir = tempfile::tempdir().unwrap();
+    let day = Arc::new(AtomicU32::new(25));
+    let day_clone = Arc::clone(&day);
+    let writer = DailyFileWriter::with_clock(
+        dir.path(),
+        "gateway",
+        Box::new(move || {
+            NaiveDate::from_ymd_opt(2026, 12, day_clone.load(Ordering::SeqCst)).unwrap()
+        }),
+    )
+    .unwrap();
+
+    writer.write_bytes(b"day-25-line\n").unwrap();
+    day.store(26, Ordering::SeqCst);
+    writer.write_bytes(b"day-26-line\n").unwrap();
+
+    let day25 = fs::read_to_string(dir.path().join("gateway-2026-12-25.log")).unwrap();
+    let day26 = fs::read_to_string(dir.path().join("gateway-2026-12-26.log")).unwrap();
+    assert!(day25.contains("day-25-line"));
+    assert!(!day25.contains("day-26-line"));
+    assert!(day26.contains("day-26-line"));
+}
+
 #[tokio::test]
 async fn builds_noop_and_otlp_providers_and_shuts_down_cleanly() {
     let dir = tempfile::tempdir().unwrap();

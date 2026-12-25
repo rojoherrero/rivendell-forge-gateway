@@ -1,3 +1,4 @@
+use std::fmt;
 use std::time::Duration;
 
 use anyhow::bail;
@@ -5,7 +6,7 @@ use serde::Deserialize;
 
 use super::duration::deserialize_duration;
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AppConfig {
     pub server: ServerConfig,
@@ -20,6 +21,34 @@ pub struct AppConfig {
     pub observability: ObservabilityConfig,
     #[serde(skip)]
     pub session_key: [u8; 32],
+}
+
+impl fmt::Debug for AppConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AppConfig")
+            .field("server", &self.server)
+            .field("upstreams", &self.upstreams)
+            .field("proxy", &self.proxy)
+            .field("auth", &self.auth)
+            .field("session", &self.session)
+            .field("csrf", &self.csrf)
+            .field("rate_limit", &self.rate_limit)
+            .field("health", &self.health)
+            .field("logging", &self.logging)
+            .field("observability", &self.observability)
+            .field("session_key", &"[REDACTED]")
+            .finish()
+    }
+}
+
+impl fmt::Display for AppConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "AppConfig(port={}, service={}, session_key=[REDACTED])",
+            self.server.port, self.observability.service_name
+        )
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -62,8 +91,8 @@ pub struct AuthConfig {
     pub jwks_min_refresh_interval: Duration,
     #[serde(deserialize_with = "deserialize_duration")]
     pub jwks_http_timeout: Duration,
-    pub jwt_issuer: String,
-    pub jwt_audience: String,
+    pub issuer: String,
+    pub audience: String,
     #[serde(deserialize_with = "deserialize_duration")]
     pub jwt_leeway: Duration,
 }
@@ -120,7 +149,7 @@ impl LoggingConfig {
         let lvl = self.level.trim().to_ascii_lowercase();
         match lvl.as_str() {
             "trace" | "debug" | "info" | "warn" | "error" => {
-                Ok(format!("rivendell_forge_gateway={lvl},tower_http={lvl}"))
+                Ok(format!("rivendell_forge_gateway={lvl}"))
             }
             other => bail!("unsupported logging.level {other:?}"),
         }

@@ -18,6 +18,7 @@ bytes = "1"
 chrono = { version = "0.4", features = ["serde"] }
 futures = "0.3"
 http = "1"
+http-body-util = "0.1"
 jsonwebtoken = { version = "9", default-features = false }
 opentelemetry = { version = "0.33", default-features = false, features = ["trace", "logs"] }
 opentelemetry-appender-tracing = { version = "0.33", default-features = false }
@@ -31,7 +32,6 @@ serde_yaml_ng = "0.10"
 sha2 = "0.10"
 thiserror = "2"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "sync", "time"] }
-tower = { version = "0.5", features = ["util"] }
 tracing = "0.1"
 tracing-opentelemetry = { version = "0.34", default-features = false }
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
@@ -39,10 +39,10 @@ url = "2"
 uuid = { version = "1", features = ["v4", "serde"] }
 
 [dev-dependencies]
-http-body-util = "0.1"
 opentelemetry_sdk = { version = "0.33", default-features = false, features = ["testing"] }
 ring = "0.17"
 tempfile = "3"
+tower = { version = "0.5", features = ["util"] }
 
 [profile.release]
 lto = true

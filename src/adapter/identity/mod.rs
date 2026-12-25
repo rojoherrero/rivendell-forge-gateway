@@ -3,8 +3,10 @@ use std::time::Duration;
 use async_trait::async_trait;
 use http::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE};
 use http::{HeaderMap, HeaderValue};
+use opentelemetry::trace::Status;
 use serde::{Deserialize, Serialize};
 use tracing::Instrument;
+use tracing_opentelemetry::OpenTelemetrySpanExt;
 
 use crate::config::UpstreamsConfig;
 use crate::domain::errors::GatewayError;
@@ -56,15 +58,26 @@ impl HttpIdentityClient {
         if let Ok(val) = HeaderValue::from_str(request_id) {
             headers.insert("x-request-id", val);
         }
-        inject_current_http_headers(&mut headers);
         headers
     }
 
-    fn map_transport_err(err: reqwest::Error, op: &str) -> GatewayError {
-        if err.is_timeout() {
+    fn map_transport_err(err: reqwest::Error, op: &str, span: &tracing::Span) -> GatewayError {
+        let gw_err = if err.is_timeout() {
             GatewayError::GatewayTimeout(format!("identity {op} timed out"))
         } else {
             GatewayError::BadGateway(format!("identity {op} unavailable"))
+        };
+        span.record("otel.status_code", "ERROR");
+        span.set_status(Status::error(gw_err.to_string()));
+        gw_err
+    }
+
+    fn record_response_status(resp: &reqwest::Response, span: &tracing::Span) {
+        let status = resp.status();
+        span.record("http.response.status_code", i64::from(status.as_u16()));
+        if status.is_server_error() {
+            span.record("otel.status_code", "ERROR");
+            span.set_status(Status::error(format!("HTTP {}", status.as_u16())));
         }
     }
 
@@ -105,20 +118,27 @@ impl IdentityClient for HttpIdentityClient {
             otel.name = "POST /v1/auth/login",
             otel.kind = "client",
             http.request.method = "POST",
+            url.full = %url,
+            http.response.status_code = tracing::field::Empty,
+            otel.status_code = tracing::field::Empty,
         );
         let mut headers = Self::base_headers(request_id);
         headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
 
-        let resp = self
-            .client
-            .post(&url)
-            .headers(headers)
-            .json(&LoginBody { email, password })
-            .send()
-            .instrument(span)
-            .await
-            .map_err(|e| Self::map_transport_err(e, "login"))?;
+        let resp = async {
+            inject_current_http_headers(&mut headers);
+            self.client
+                .post(&url)
+                .headers(headers)
+                .json(&LoginBody { email, password })
+                .send()
+                .await
+        }
+        .instrument(span.clone())
+        .await
+        .map_err(|e| Self::map_transport_err(e, "login", &span))?;
 
+        Self::record_response_status(&resp, &span);
         if !resp.status().is_success() {
             return Err(Self::map_error_status(resp, "invalid email or password").await);
         }
@@ -143,20 +163,27 @@ impl IdentityClient for HttpIdentityClient {
             otel.name = "POST /v1/auth/refresh",
             otel.kind = "client",
             http.request.method = "POST",
+            url.full = %url,
+            http.response.status_code = tracing::field::Empty,
+            otel.status_code = tracing::field::Empty,
         );
         let mut headers = Self::base_headers(request_id);
         headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
 
-        let resp = self
-            .client
-            .post(&url)
-            .headers(headers)
-            .json(&RefreshBody { refresh_token })
-            .send()
-            .instrument(span)
-            .await
-            .map_err(|e| Self::map_transport_err(e, "refresh"))?;
+        let resp = async {
+            inject_current_http_headers(&mut headers);
+            self.client
+                .post(&url)
+                .headers(headers)
+                .json(&RefreshBody { refresh_token })
+                .send()
+                .await
+        }
+        .instrument(span.clone())
+        .await
+        .map_err(|e| Self::map_transport_err(e, "refresh", &span))?;
 
+        Self::record_response_status(&resp, &span);
         if !resp.status().is_success() {
             return Err(Self::map_error_status(resp, "session expired").await);
         }
@@ -177,18 +204,27 @@ impl IdentityClient for HttpIdentityClient {
             otel.name = "POST /v1/auth/logout",
             otel.kind = "client",
             http.request.method = "POST",
+            url.full = %url,
+            http.response.status_code = tracing::field::Empty,
+            otel.status_code = tracing::field::Empty,
         );
         let mut headers = Self::base_headers(request_id);
         headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
 
-        let _ = self
-            .client
-            .post(&url)
-            .headers(headers)
-            .json(&RefreshBody { refresh_token })
-            .send()
-            .instrument(span)
-            .await;
+        if let Ok(resp) = async {
+            inject_current_http_headers(&mut headers);
+            self.client
+                .post(&url)
+                .headers(headers)
+                .json(&RefreshBody { refresh_token })
+                .send()
+                .await
+        }
+        .instrument(span.clone())
+        .await
+        {
+            Self::record_response_status(&resp, &span);
+        }
         Ok(())
     }
 
@@ -199,21 +235,24 @@ impl IdentityClient for HttpIdentityClient {
             otel.name = "GET /v1/auth/me",
             otel.kind = "client",
             http.request.method = "GET",
+            url.full = %url,
+            http.response.status_code = tracing::field::Empty,
+            otel.status_code = tracing::field::Empty,
         );
         let mut headers = Self::base_headers(request_id);
         let bearer = HeaderValue::from_str(&format!("Bearer {access_token}"))
             .map_err(|_| GatewayError::Unauthorized("invalid access token format".into()))?;
         headers.insert(AUTHORIZATION, bearer);
 
-        let resp = self
-            .client
-            .get(&url)
-            .headers(headers)
-            .send()
-            .instrument(span)
-            .await
-            .map_err(|e| Self::map_transport_err(e, "me"))?;
+        let resp = async {
+            inject_current_http_headers(&mut headers);
+            self.client.get(&url).headers(headers).send().await
+        }
+        .instrument(span.clone())
+        .await
+        .map_err(|e| Self::map_transport_err(e, "me", &span))?;
 
+        Self::record_response_status(&resp, &span);
         if !resp.status().is_success() {
             return Err(Self::map_error_status(resp, "unable to load user profile").await);
         }

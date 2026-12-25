@@ -25,8 +25,8 @@ auth:
   jwks_cache_ttl: 5m
   jwks_min_refresh_interval: 15s
   jwks_http_timeout: 5s
-  jwt_issuer: rivendell-forge-identity
-  jwt_audience: rivendell-forge
+  issuer: rivendell-forge-identity
+  audience: rivendell-forge
   jwt_leeway: 30s
 
 session:
