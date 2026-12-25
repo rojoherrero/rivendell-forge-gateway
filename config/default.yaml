@@ -1,0 +1,60 @@
+# Default non-secret configuration for rivendell-forge-gateway (ADR 0011 & ADR 0014).
+# Secrets (SESSION_KEY / SESSION_KEY_FILE) are NEVER stored here.
+
+server:
+  port: 8080
+  shutdown_timeout: 15s
+  trust_proxy_headers: false
+
+upstreams:
+  identity: http://localhost:8081
+  smiths: http://localhost:8082
+  materials: http://localhost:8083
+  commissions: http://localhost:8084
+  web: http://localhost:5173
+  mf_inventory: http://localhost:5174
+  mf_workforce: http://localhost:5175
+  mf_commerce: http://localhost:5176
+
+proxy:
+  request_timeout: 30s
+  max_body_bytes: 2097152
+
+auth:
+  jwks_url: http://localhost:8081/.well-known/jwks.json
+  jwks_cache_ttl: 5m
+  jwks_min_refresh_interval: 15s
+  jwks_http_timeout: 5s
+  jwt_issuer: rivendell-forge-identity
+  jwt_audience: rivendell-forge
+  jwt_leeway: 30s
+
+session:
+  cookie_name: forge_session
+  cookie_secure: false
+  cookie_max_age: 168h
+  refresh_skew: 30s
+  refresh_grace_ttl: 15s
+
+csrf:
+  header_name: X-Forge-CSRF
+  header_value: "1"
+  allowed_origins:
+    - http://localhost:8080
+
+rate_limit:
+  auth_per_minute: 10
+  auth_burst: 10
+
+health:
+  probe_timeout: 2s
+
+logging:
+  level: info
+  dir: ""
+
+observability:
+  service_name: rivendell-forge-gateway
+  otlp_endpoint: ""
+  sampler: parentbased_always_on
+  sampler_arg: 1.0

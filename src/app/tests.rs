@@ -1,0 +1,311 @@
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use async_trait::async_trait;
+use tokio::sync::Mutex;
+
+use crate::domain::errors::GatewayError;
+use crate::domain::model::{AuthUser, ServiceHealthMap, SessionTokens, VerifiedClaims};
+use crate::domain::ports::{HealthProber, IdentityClient, SessionCipher, TokenVerifier};
+
+use super::BffService;
+
+struct FakeCipher;
+
+impl SessionCipher for FakeCipher {
+    fn seal(&self, tokens: &SessionTokens) -> Result<String, GatewayError> {
+        Ok(format!(
+            "sealed:{}|{}",
+            tokens.access_token, tokens.refresh_token
+        ))
+    }
+
+    fn open(&self, sealed: &str) -> Result<SessionTokens, GatewayError> {
+        let rest = sealed
+            .strip_prefix("sealed:")
+            .ok_or_else(|| GatewayError::Unauthorized("bad cookie".into()))?;
+        let (a, r) = rest
+            .split_once('|')
+            .ok_or_else(|| GatewayError::Unauthorized("bad cookie".into()))?;
+        Ok(SessionTokens {
+            access_token: a.to_string(),
+            refresh_token: r.to_string(),
+        })
+    }
+}
+
+struct FakeVerifier {
+    exp_override: Mutex<i64>,
+}
+
+impl FakeVerifier {
+    fn new(exp: i64) -> Self {
+        Self {
+            exp_override: Mutex::new(exp),
+        }
+    }
+}
+
+#[async_trait]
+impl TokenVerifier for FakeVerifier {
+    async fn verify(&self, token: &str) -> Result<VerifiedClaims, GatewayError> {
+        if token == "invalid" || token == "expired-jwt" {
+            return Err(GatewayError::Unauthorized("expired or invalid jwt".into()));
+        }
+        let exp = if token == "expiring-soon" {
+            now_unix() + 5
+        } else {
+            *self.exp_override.lock().await
+        };
+        Ok(VerifiedClaims {
+            subject: "user-1".into(),
+            email: "elrond@rivendell.elf".into(),
+            roles: vec!["steward".into()],
+            exp,
+        })
+    }
+}
+
+struct FakeIdentity {
+    refresh_calls: AtomicUsize,
+    logout_calls: AtomicUsize,
+    fail_refresh: bool,
+    delay_refresh: Duration,
+}
+
+impl FakeIdentity {
+    fn new() -> Self {
+        Self {
+            refresh_calls: AtomicUsize::new(0),
+            logout_calls: AtomicUsize::new(0),
+            fail_refresh: false,
+            delay_refresh: Duration::from_millis(0),
+        }
+    }
+}
+
+#[async_trait]
+impl IdentityClient for FakeIdentity {
+    async fn login(
+        &self,
+        email: &str,
+        password: &str,
+        _request_id: &str,
+    ) -> Result<SessionTokens, GatewayError> {
+        if password != "secret" {
+            return Err(GatewayError::Unauthorized("invalid credentials".into()));
+        }
+        Ok(SessionTokens {
+            access_token: format!("jwt-for-{email}"),
+            refresh_token: "rt-1".into(),
+        })
+    }
+
+    async fn refresh(
+        &self,
+        refresh_token: &str,
+        _request_id: &str,
+    ) -> Result<SessionTokens, GatewayError> {
+        if !self.delay_refresh.is_zero() {
+            tokio::time::sleep(self.delay_refresh).await;
+        }
+        let n = self.refresh_calls.fetch_add(1, Ordering::SeqCst) + 1;
+        if self.fail_refresh || refresh_token == "revoked" {
+            return Err(GatewayError::Unauthorized("refresh revoked".into()));
+        }
+        Ok(SessionTokens {
+            access_token: format!("fresh-jwt-{n}"),
+            refresh_token: format!("rt-rotated-{n}"),
+        })
+    }
+
+    async fn logout(&self, _refresh_token: &str, _request_id: &str) -> Result<(), GatewayError> {
+        self.logout_calls.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+
+    async fn get_me(
+        &self,
+        access_token: &str,
+        _request_id: &str,
+    ) -> Result<AuthUser, GatewayError> {
+        if access_token == "me-unauthorized" {
+            return Err(GatewayError::Unauthorized("deactivated".into()));
+        }
+        Ok(AuthUser {
+            id: "u-1".into(),
+            email: "elrond@rivendell.elf".into(),
+            display_name: "Elrond".into(),
+            roles: vec!["steward".into()],
+            status: "active".into(),
+            created_at: "2026-12-25T00:00:00Z".into(),
+            updated_at: "2026-12-25T00:00:00Z".into(),
+        })
+    }
+}
+
+struct FakeProber(ServiceHealthMap);
+
+#[async_trait]
+impl HealthProber for FakeProber {
+    async fn probe_all(&self, _request_id: &str) -> ServiceHealthMap {
+        self.0.clone()
+    }
+}
+
+fn now_unix() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64
+}
+
+fn make_service(identity: Arc<FakeIdentity>, health: ServiceHealthMap) -> BffService {
+    BffService::new(
+        Arc::new(FakeCipher),
+        Arc::new(FakeVerifier::new(now_unix() + 600)),
+        identity,
+        Arc::new(FakeProber(health)),
+        Duration::from_secs(30),
+        Duration::from_secs(15),
+    )
+}
+
+#[tokio::test]
+async fn login_session_and_logout_flow() {
+    let identity = Arc::new(FakeIdentity::new());
+    let svc = make_service(
+        Arc::clone(&identity),
+        ServiceHealthMap {
+            identity: true,
+            smiths: true,
+            materials: true,
+            commissions: true,
+        },
+    );
+
+    let (user, cookie) = svc
+        .login("elrond@rivendell.elf", "secret", "req-1")
+        .await
+        .unwrap();
+    assert_eq!(user.display_name, "Elrond");
+    assert!(cookie.starts_with("sealed:jwt-for-elrond@rivendell.elf|rt-1"));
+
+    let (sess_user, updated) = svc.session(Some(&cookie), "req-2").await.unwrap();
+    assert_eq!(sess_user.email, "elrond@rivendell.elf");
+    assert!(updated.is_none());
+
+    svc.logout(Some(&cookie), "req-3").await;
+    assert_eq!(identity.logout_calls.load(Ordering::SeqCst), 1);
+
+    // Missing cookie -> 401 without clearing
+    let err = svc.session(None, "req-4").await.unwrap_err();
+    assert_eq!(err.status_code(), 401);
+    assert!(!err.should_clear_cookie());
+
+    // Tampered cookie -> 401 + clear cookie
+    let err = svc.session(Some("corrupt"), "req-5").await.unwrap_err();
+    assert_eq!(err.status_code(), 401);
+    assert!(err.should_clear_cookie());
+}
+
+#[tokio::test]
+async fn single_flight_and_grace_cache_prevent_double_refresh() {
+    let mut id = FakeIdentity::new();
+    id.delay_refresh = Duration::from_millis(40);
+    let identity = Arc::new(id);
+    let svc = Arc::new(make_service(
+        Arc::clone(&identity),
+        ServiceHealthMap {
+            identity: true,
+            smiths: true,
+            materials: true,
+            commissions: true,
+        },
+    ));
+
+    let expired_cookie = "sealed:expired-jwt|rt-concurrent";
+    let (r1, r2, r3) = tokio::join!(
+        svc.resolve_api_auth(None, Some(expired_cookie), "req-a"),
+        svc.resolve_api_auth(None, Some(expired_cookie), "req-b"),
+        svc.resolve_api_auth(None, Some(expired_cookie), "req-c"),
+    );
+
+    let r1 = r1.unwrap();
+    let r2 = r2.unwrap();
+    let r3 = r3.unwrap();
+    assert_eq!(r1.bearer_token, "fresh-jwt-1");
+    assert_eq!(r2.bearer_token, "fresh-jwt-1");
+    assert_eq!(r3.bearer_token, "fresh-jwt-1");
+    assert!(r1.updated_cookie.is_some());
+    assert_eq!(identity.refresh_calls.load(Ordering::SeqCst), 1);
+
+    // Straggler arriving right after leader finished still hits 15s grace cache!
+    let straggler = svc
+        .resolve_api_auth(None, Some(expired_cookie), "req-straggler")
+        .await
+        .unwrap();
+    assert_eq!(straggler.bearer_token, "fresh-jwt-1");
+    assert_eq!(identity.refresh_calls.load(Ordering::SeqCst), 1);
+
+    // Logout evicts the grace cache entry
+    svc.logout(Some(expired_cookie), "req-logout").await;
+    let after_evict = svc
+        .resolve_api_auth(None, Some(expired_cookie), "req-after")
+        .await
+        .unwrap();
+    assert_eq!(after_evict.bearer_token, "fresh-jwt-2");
+    assert_eq!(identity.refresh_calls.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn proactive_refresh_bearer_passthrough_and_health_aggregation() {
+    let identity = Arc::new(FakeIdentity::new());
+    let svc = make_service(
+        Arc::clone(&identity),
+        ServiceHealthMap {
+            identity: true,
+            smiths: false,
+            materials: true,
+            commissions: true,
+        },
+    );
+
+    // Expiring soon triggers proactive refresh
+    let res = svc
+        .resolve_api_auth(None, Some("sealed:expiring-soon|rt-skew"), "req-1")
+        .await
+        .unwrap();
+    assert_eq!(res.bearer_token, "fresh-jwt-1");
+    assert!(res.updated_cookie.is_some());
+
+    // Direct Bearer JWT passes through without cookie
+    let bearer = svc
+        .resolve_api_auth(Some("valid-bearer"), None, "req-2")
+        .await
+        .unwrap();
+    assert_eq!(bearer.bearer_token, "valid-bearer");
+    assert!(bearer.updated_cookie.is_none());
+
+    // Invalid Bearer fails fast
+    assert_eq!(
+        svc.resolve_api_auth(Some("invalid"), None, "req-3")
+            .await
+            .unwrap_err()
+            .status_code(),
+        401
+    );
+
+    // Revoked refresh clears cookie
+    let revoked_err = svc
+        .resolve_api_auth(None, Some("sealed:expired-jwt|revoked"), "req-4")
+        .await
+        .unwrap_err();
+    assert!(revoked_err.should_clear_cookie());
+
+    // Health aggregation reports degraded when any service is false
+    let health = svc.aggregated_health("req-5").await;
+    assert_eq!(health.status, "degraded");
+    assert!(!health.services.smiths);
+}
