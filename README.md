@@ -10,13 +10,13 @@ Single-origin **Edge Gateway and Token-Handler BFF** (`:8080`) for **The Forge o
 - **Token-Handler BFF (`/bff/auth/*`):** Issues AES-256-GCM AEAD-encrypted `HttpOnly; SameSite=Lax` session cookies (`forge_session`, key persisted in OpenBao via `SESSION_KEY_FILE`), performs transparent server-side single-flight refresh with a 15s rotated-token grace cache, enforces stateless CSRF protection (`X-Forge-CSRF: 1` + `Origin`/`Sec-Fetch-Site`), and strips `Cookie` headers upstream.
 - **Defense-in-Depth Edge AuthN:** Validates Ed25519 JWTs locally via cached `identity` JWKS for both browser cookie sessions and direct `Authorization: Bearer` clients (Bruno, future Slice 18 Android App), rejecting invalid requests at `:8080` with uniform `{code, message, request_id}` JSON.
 - **Targeted Rate Limiting & Aggregation:** Per-IP token-bucket rate limiting (`429 Too Many Requests` + `Retry-After`) on public auth endpoints and concurrent `GET /bff/health` aggregation.
-- **Platform Parity:** Externalized YAML config + OpenBao `*_FILE` secrets ([ADR 0011](https://github.com/rojoherrero/rivendell-forge-docs/blob/main/docs/adr/0011-config-and-secrets-vault.md)) and opt-in pure-Rust OpenTelemetry OTLP/HTTP root tracing + daily JSONL logs ([ADR 0012](https://github.com/rojoherrero/rivendell-forge-docs/blob/main/docs/adr/0012-opentelemetry-and-distributed-observability.md)).
+- **Platform Parity:** Externalized YAML config + OpenBao `*_FILE` secrets ([ADR 0011](https://github.com/rojoherrero/rivendell-forge-docs/blob/main/adr/0011-config-and-secrets-vault.md)) and opt-in pure-Rust OpenTelemetry OTLP/HTTP root tracing + daily JSONL logs ([ADR 0012](https://github.com/rojoherrero/rivendell-forge-docs/blob/main/adr/0012-opentelemetry-and-distributed-observability.md)).
 
 ## Architecture & Contracts
 
-- **ADR:** [ADR 0014 — Unified Rust Edge Gateway and Lean BFF](https://github.com/rojoherrero/rivendell-forge-docs/blob/main/docs/adr/0014-edge-gateway-and-lean-bff.md)
+- **ADR:** [ADR 0014 — Unified Rust Edge Gateway and Lean BFF](https://github.com/rojoherrero/rivendell-forge-docs/blob/main/adr/0014-edge-gateway-and-lean-bff.md)
 - **Spec:** [Spec 009 — Edge Gateway & Lean BFF](https://github.com/rojoherrero/rivendell-forge-docs/blob/main/specs/009-edge-gateway-bff.md)
-- **Rust Baseline:** [ADR 0007 — Rust Service Baseline & Testing](https://github.com/rojoherrero/rivendell-forge-docs/blob/main/docs/adr/0007-rust-service-stack-and-testing.md)
+- **Rust Baseline:** [ADR 0007 — Rust Service Baseline & Testing](https://github.com/rojoherrero/rivendell-forge-docs/blob/main/adr/0007-rust-service-stack-and-testing.md)
 
 ## Quality Gates & Commands
 

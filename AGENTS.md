@@ -3,7 +3,7 @@
 Follow the shared engineering playbook and accepted ADRs in `../rivendell-forge-docs/`:
 - Playbook: `../rivendell-forge-docs/AGENTS.md`
 - Slice Spec: `../rivendell-forge-docs/specs/009-edge-gateway-bff.md` *(Slice 9)*
-- ADRs: `../rivendell-forge-docs/docs/adr/` (especially ADR 0003, ADR 0005, ADR 0007, ADR 0011, ADR 0012, ADR 0013, ADR 0014)
+- ADRs: `../rivendell-forge-docs/adr/` (especially ADR 0003, ADR 0005, ADR 0007, ADR 0011, ADR 0012, ADR 0013, ADR 0014)
 
 ## Local Rules
 
