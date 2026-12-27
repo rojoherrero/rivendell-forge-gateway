@@ -28,9 +28,7 @@ fn default_base_path() -> &'static str {
 /// 3. Standard environment variable overrides
 /// 4. Required `SESSION_KEY_FILE` / `SESSION_KEY` secret (32-byte AES-256-GCM key)
 pub fn load_config() -> anyhow::Result<AppConfig> {
-    let overlay = std::env::var("CONFIG_FILE")
-        .ok()
-        .filter(|v| !v.trim().is_empty());
+    let overlay = non_empty(std::env::var("CONFIG_FILE").ok());
     load_config_from(default_base_path(), overlay.as_deref(), |k| {
         std::env::var(k).ok()
     })
@@ -55,9 +53,7 @@ where
 /// optional `CONFIG_FILE` overlay, and `PORT`/`SERVER_PORT` env overrides without
 /// requiring `SESSION_KEY_FILE` or `SESSION_KEY`.
 pub fn load_healthcheck_port() -> anyhow::Result<u16> {
-    let overlay = std::env::var("CONFIG_FILE")
-        .ok()
-        .filter(|v| !v.trim().is_empty());
+    let overlay = non_empty(std::env::var("CONFIG_FILE").ok());
     load_healthcheck_port_from(default_base_path(), overlay.as_deref(), |k| {
         std::env::var(k).ok()
     })

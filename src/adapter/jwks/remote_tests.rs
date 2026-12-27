@@ -317,3 +317,166 @@ async fn concurrent_unknown_kid_and_expired_ttl_coalesce_to_single_http_call() {
     }
     assert_eq!(hits.load(Ordering::SeqCst), 2);
 }
+
+#[tokio::test]
+async fn explicit_refresh_cache_hit_and_expired_jwt_do_not_trigger_extra_fetches() {
+    let (pkcs8_1, pub_1) = gen_keypair();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_clone = Arc::clone(&hits);
+
+    let app = Router::new().route(
+        "/.well-known/jwks.json",
+        get(move || {
+            hits_clone.fetch_add(1, Ordering::SeqCst);
+            let p1 = pub_1.clone();
+            async move {
+                Json(json!({
+                    "keys": [
+                        {"kty": "OKP", "crv": "Ed25519", "alg": "EdDSA", "kid": "k1", "x": p1}
+                    ]
+                }))
+            }
+        }),
+    );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let verifier = JwksTokenVerifier::from_config(JwksVerifierConfig {
+        jwks_url: format!("http://{addr}/.well-known/jwks.json"),
+        issuer: "rivendell-forge-identity".into(),
+        audience: "rivendell-forge".into(),
+        cache_ttl: Duration::from_secs(60),
+        min_refresh_interval: Duration::from_millis(1),
+        http_timeout: Duration::from_secs(2),
+        jwt_leeway: Duration::from_secs(30),
+    })
+    .unwrap();
+
+    // Explicit warm-up refresh populates the cache in 1 HTTP call.
+    verifier.refresh().await.unwrap();
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+    // Wait past min_refresh_interval while cache_ttl is still fresh -> must NOT refetch.
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    let tok1 = sign(&pkcs8_1, "k1");
+    assert_eq!(verifier.verify(&tok1).await.unwrap().subject, "u-1");
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+    // Expired JWT signed by the valid key must fail 401 WITHOUT triggering a signature-mismatch refetch.
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let mut header = Header::new(Algorithm::EdDSA);
+    header.kid = Some("k1".into());
+    let expired = encode(
+        &header,
+        &JwtClaims {
+            sub: "u-1".into(),
+            email: "elrond@rivendell.elf".into(),
+            roles: vec!["steward".into()],
+            iss: "rivendell-forge-identity".into(),
+            aud: "rivendell-forge".into(),
+            exp: now - 120,
+        },
+        &EncodingKey::from_ed_der(&pkcs8_1),
+    )
+    .unwrap();
+    assert_eq!(
+        verifier.verify(&expired).await.unwrap_err().status_code(),
+        401
+    );
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+    // Explicit refresh against an unreachable endpoint surfaces an error.
+    let dead_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dead_addr = dead_listener.local_addr().unwrap();
+    drop(dead_listener);
+    let broken = JwksTokenVerifier::from_config(JwksVerifierConfig {
+        jwks_url: format!("http://{dead_addr}/.well-known/jwks.json"),
+        issuer: "rivendell-forge-identity".into(),
+        audience: "rivendell-forge".into(),
+        cache_ttl: Duration::from_secs(60),
+        min_refresh_interval: Duration::from_millis(1),
+        http_timeout: Duration::from_millis(200),
+        jwt_leeway: Duration::from_secs(30),
+    })
+    .unwrap();
+    assert!(broken.refresh().await.is_err());
+}
+
+#[tokio::test]
+async fn concurrent_signature_mismatch_coalesces_refresh_and_serves_rotated_key_to_waiters() {
+    let (pkcs8_1, pub_1) = gen_keypair();
+    let (pkcs8_2, pub_2) = gen_keypair();
+    let rotated = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let hits = Arc::new(AtomicUsize::new(0));
+    let rotated_clone = Arc::clone(&rotated);
+    let hits_clone = Arc::clone(&hits);
+
+    let app = Router::new().route(
+        "/.well-known/jwks.json",
+        get(move || {
+            hits_clone.fetch_add(1, Ordering::SeqCst);
+            let is_rotated = rotated_clone.load(Ordering::SeqCst);
+            let p1 = pub_1.clone();
+            let p2 = pub_2.clone();
+            async move {
+                if is_rotated {
+                    tokio::time::sleep(Duration::from_millis(40)).await;
+                }
+                let x = if is_rotated { p2 } else { p1 };
+                Json(json!({
+                    "keys": [
+                        {"kty": "OKP", "crv": "Ed25519", "alg": "EdDSA", "kid": "k1", "x": x}
+                    ]
+                }))
+            }
+        }),
+    );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let verifier = Arc::new(
+        JwksTokenVerifier::from_config(JwksVerifierConfig {
+            jwks_url: format!("http://{addr}/.well-known/jwks.json"),
+            issuer: "rivendell-forge-identity".into(),
+            audience: "rivendell-forge".into(),
+            cache_ttl: Duration::from_secs(60),
+            min_refresh_interval: Duration::from_millis(150),
+            http_timeout: Duration::from_secs(2),
+            jwt_leeway: Duration::from_secs(30),
+        })
+        .unwrap(),
+    );
+
+    // Prime cache with initial key k1.
+    let tok1 = sign(&pkcs8_1, "k1");
+    assert!(verifier.verify(&tok1).await.is_ok());
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+    // Rotate key under the same kid and wait past min_refresh_interval.
+    rotated.store(true, Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_millis(160)).await;
+
+    // 6 concurrent signature-mismatch requests coalesce into 1 refresh; all 6 succeed.
+    let tok2 = sign(&pkcs8_2, "k1");
+    let mut handles = Vec::new();
+    for _ in 0..6 {
+        let v = Arc::clone(&verifier);
+        let t = tok2.clone();
+        handles.push(tokio::spawn(async move { v.verify(&t).await }));
+    }
+    for h in handles {
+        assert_eq!(h.await.unwrap().unwrap().subject, "u-1");
+    }
+    assert_eq!(hits.load(Ordering::SeqCst), 2);
+}

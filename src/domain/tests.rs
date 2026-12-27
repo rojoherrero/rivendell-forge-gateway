@@ -15,25 +15,45 @@ fn route_classification_matches_spec_009() {
     assert!(reg.rate_limited);
 
     let jwks = classify_route("/.well-known/jwks.json");
+    assert_eq!(jwks.upstream, UpstreamKind::Identity);
     assert!(!jwks.requires_auth);
     assert!(!jwks.rate_limited);
+    assert!(jwks.strip_cookies);
 
-    for protected in [
-        "/v1/auth/me",
-        "/v1/identities",
-        "/v1/smiths",
-        "/v1/materials/123",
-        "/v1/commissions/abc/approve",
-    ] {
-        let decision = classify_route(protected);
-        assert!(decision.requires_auth, "{protected} should require auth");
-        assert!(decision.strip_cookies, "{protected} should strip cookies");
+    for public_auth in ["/v1/auth/refresh", "/v1/auth/logout"] {
+        let decision = classify_route(public_auth);
+        assert_eq!(decision.upstream, UpstreamKind::Identity);
+        assert!(!decision.requires_auth);
+        assert!(!decision.rate_limited);
+        assert!(decision.strip_cookies);
     }
 
-    let health = classify_route("/health/commissions");
-    assert_eq!(health.upstream, UpstreamKind::Commissions);
-    assert_eq!(health.rewrite_path, Some("/readyz"));
-    assert!(!health.requires_auth);
+    for (path, expected_upstream) in [
+        ("/v1/auth/me", UpstreamKind::Identity),
+        ("/v1/auth/sessions", UpstreamKind::Identity),
+        ("/v1/identities", UpstreamKind::Identity),
+        ("/v1/smiths", UpstreamKind::Smiths),
+        ("/v1/materials/123", UpstreamKind::Materials),
+        ("/v1/commissions/abc/approve", UpstreamKind::Commissions),
+    ] {
+        let decision = classify_route(path);
+        assert_eq!(decision.upstream, expected_upstream, "{path} upstream");
+        assert!(decision.requires_auth, "{path} should require auth");
+        assert!(decision.strip_cookies, "{path} should strip cookies");
+    }
+
+    for (path, expected_upstream) in [
+        ("/health/identity", UpstreamKind::Identity),
+        ("/health/smiths", UpstreamKind::Smiths),
+        ("/health/materials", UpstreamKind::Materials),
+        ("/health/commissions", UpstreamKind::Commissions),
+    ] {
+        let health = classify_route(path);
+        assert_eq!(health.upstream, expected_upstream);
+        assert_eq!(health.rewrite_path, Some("/readyz"));
+        assert!(!health.requires_auth);
+        assert!(health.strip_cookies);
+    }
 
     let mfe = classify_route("/mf/commerce/entry.js");
     assert_eq!(mfe.upstream, UpstreamKind::MfCommerce);

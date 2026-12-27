@@ -1,6 +1,6 @@
 # `rivendell-forge-gateway` — Edge Gateway & Lean BFF (Rust — Slice 9)
 
-![Rust](https://img.shields.io/badge/Rust-Axum%20%2B%20Hyper-CE422B?logo=rust&logoColor=white) ![Coverage](https://img.shields.io/badge/coverage-87.7%25-brightgreen) ![Interface](https://img.shields.io/badge/interface-Edge%20Gateway%20%C2%B7%20BFF%20%C2%B7%20OTel-6E56CF) ![License](https://img.shields.io/badge/license-MIT-blue)
+![Rust](https://img.shields.io/badge/Rust-Axum%20%2B%20Hyper-CE422B?logo=rust&logoColor=white) ![Coverage](https://img.shields.io/badge/coverage-90.0%25-brightgreen) ![Mutation](https://img.shields.io/badge/mutation-95.9%25-brightgreen) ![Interface](https://img.shields.io/badge/interface-Edge%20Gateway%20%C2%B7%20BFF%20%C2%B7%20OTel-6E56CF) ![License](https://img.shields.io/badge/license-MIT-blue)
 
 Single-origin **Edge Gateway and Token-Handler BFF** (`:8080`) for **The Forge of Rivendell**, built in Rust (`tokio` + `axum` + `reqwest` + `rustls` + `aes-gcm` + `jsonwebtoken`) and packaged as a **7.58 MB** static `musl` binary on `distroless/static-debian12:nonroot` (~3.2 MB runtime RAM).
 
@@ -25,5 +25,7 @@ make fmt          # cargo fmt --check
 make lint         # cargo clippy --all-targets -- -D warnings
 make test         # Unit & mock-upstream HTTP router tests
 make coverage     # Pure prod line coverage (terminal + coverage/index.html + coverage/lcov.info)
+make mutants      # Scoped cargo-mutants run (>= 85% score gate, updates README badge)
+make mutants-diff # Run cargo-mutants only on lines changed since DIFF_BASE (default: HEAD)
 make build-image  # Build minimal 7.58 MB static musl + distroless OCI image
 ```

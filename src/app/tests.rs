@@ -409,3 +409,43 @@ async fn grace_cache_enforces_capacity_cap_by_evicting_earliest_expiring() {
     assert_eq!(identity.refresh_calls.load(Ordering::SeqCst), 4);
     assert_eq!(mgr.grace_len().await, 2);
 }
+
+#[tokio::test]
+async fn zero_grace_ttl_or_zero_capacity_disables_grace_caching() {
+    use super::session_manager::SessionManager;
+
+    // Zero grace_ttl with non-zero capacity must not cache rotated tokens.
+    let identity_zero_ttl = Arc::new(FakeIdentity::new());
+    let mgr_zero_ttl = SessionManager::new(
+        Arc::clone(&identity_zero_ttl) as Arc<dyn IdentityClient>,
+        Duration::ZERO,
+    );
+    mgr_zero_ttl
+        .refresh_single_flight("rt-z1", "req-1")
+        .await
+        .unwrap();
+    assert_eq!(mgr_zero_ttl.grace_len().await, 0);
+    mgr_zero_ttl
+        .refresh_single_flight("rt-z1", "req-2")
+        .await
+        .unwrap();
+    assert_eq!(identity_zero_ttl.refresh_calls.load(Ordering::SeqCst), 2);
+
+    // Non-zero grace_ttl with zero capacity must also not cache rotated tokens.
+    let identity_zero_cap = Arc::new(FakeIdentity::new());
+    let mgr_zero_cap = SessionManager::with_max_grace_entries(
+        Arc::clone(&identity_zero_cap) as Arc<dyn IdentityClient>,
+        Duration::from_secs(30),
+        0,
+    );
+    mgr_zero_cap
+        .refresh_single_flight("rt-z2", "req-3")
+        .await
+        .unwrap();
+    assert_eq!(mgr_zero_cap.grace_len().await, 0);
+    mgr_zero_cap
+        .refresh_single_flight("rt-z2", "req-4")
+        .await
+        .unwrap();
+    assert_eq!(identity_zero_cap.refresh_calls.load(Ordering::SeqCst), 2);
+}

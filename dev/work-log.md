@@ -40,3 +40,26 @@ Chronological record of completed slices, refactors, verification results, and m
 ### Metrics & Verification
 - **Tests & Quality Gates:** **35/35** tests passing (`cargo test`), `cargo fmt --check` clean, `cargo clippy --all-targets -- -D warnings` clean (0 warnings), max non-test source file **315 LOC** (≤ 350 LOC ceiling), zero forbidden imports in `domain/` & `app/`, pure-Rust TLS (zero OpenSSL).
 - **Coverage & OCI Build:** `make coverage` (now with `cargo llvm-cov clean --workspace`) **87.7%** pure prod lines (up from 86.7%); `make build-image` **7.61 MB** `distroless/static-debian12:nonroot` OCI image.
+
+---
+
+## 2026-12-27 — Slice 11 (Wave 1): Mutation Testing Integration (`cargo-mutants`)
+
+### Summary of Changes
+- **Mutation Testing Configuration (`.cargo/mutants.toml`):**
+  - Scoped `cargo-mutants` (`27.1.0`) via `examine_globs` to high-leverage domain, application, security, and configuration modules (`src/domain/{model,policy,errors}.rs`, `src/app/{bff_service,session_manager}.rs`, `src/adapter/{crypto/mod,ratelimit/mod,jwks/mod,jwks/cache,http/cookie}.rs`, `src/config/{duration,loader}.rs`), excluding test files, `src/main.rs`, `src/logging.rs`, `src/observability/**`, and HTTP/proxy/identity transport glue, with `exclude_re = []` (zero regex suppressions).
+- **Build, Hygiene & Docs (`Makefile`, `.gitignore`, `.containerignore`, `README.md`):**
+  - Added `make mutants` (`MUTATION_MIN_SCORE ?= 85`, tolerating `cargo-mutants` exit `0`/`2` while failing on timeouts/build errors, invoking `../rivendell-forge-docs/scripts/update-mutation-badge.sh` to enforce the gate and update the `README.md` badge) and `make mutants-diff` (`DIFF_BASE ?= HEAD` with `trap`-cleaned diff file).
+  - Added `mutants/` and `mutants.out/` to `.gitignore` and `.containerignore`.
+  - Added `![Mutation]` shields.io badge beside `![Coverage]` in `README.md` and documented `make mutants` and `make mutants-diff`.
+- **Test & Code Hardening Driven by Baseline Mutation Analysis (`79.9%` → `95.9%`):**
+  - `src/domain/tests.rs`: Strengthened `classify_route` assertions to verify `UpstreamKind::Identity` on `/.well-known/jwks.json` (previously unverified, allowing deletion to fall through to `Web`), `/v1/auth/refresh`, `/v1/auth/logout`, `/v1/auth/*` fallback, and all four `/health/*` routes.
+  - `src/adapter/ratelimit/mod.rs`: Extracted deterministic `check_at(&self, client_key, now)` helper and added unit tests validating exact token refill rates, `retry_after_secs` math, and idle-eviction behavior.
+  - `src/app/tests.rs`: Added `SessionManager` tests verifying zero `grace_ttl` and zero `max_grace_entries` disable grace caching independently.
+  - `src/config/loader.rs` & `src/config/tests.rs`: Reused `non_empty()` for `CONFIG_FILE` lookup in `load_config`/`load_healthcheck_port`; added tests for `load_healthcheck_port()`, 43-char all-hex base64url keys in `decode_session_key`, `https://`/non-HTTP(S) URL schemes, independent CSRF/rate-limit/port/body/cookie/sampler_arg validation rules, and false/invalid boolean env overrides.
+  - `src/adapter/jwks/remote_tests.rs`: Added tests for explicit `JwksTokenVerifier::refresh()` (success & unreachable error), fresh-cache hits avoiding extra HTTP calls after `min_refresh_interval`, expired JWTs not triggering signature-mismatch JWKS refetches, and concurrent signature-mismatch refresh coalescing.
+
+### Metrics & Verification
+- **Mutation Testing (`make mutants`):** **95.9%** score (`caught=189`, `missed=8`, `timeout=0`, `unviable=39` out of 236 mutants; up from `79.9%` baseline `caught=155`, `missed=39`, `timeout=0`, `unviable=43`); remaining 8 survivors are predominantly equivalent double-checked-lock fast paths and nanosecond `Instant` boundary comparisons.
+- **Tests & Coverage (`make fmt`, `make lint`, `make test`, `make coverage`):** **42/42** tests passing; **90.0%** (`89.99%`) pure production line coverage; `cargo fmt --check` and `cargo clippy --all-targets -- -D warnings` clean; max non-test production file **315 LOC** (≤ 350 LOC ceiling).
+- **Diff Mutation Smoke Test (`make mutants-diff`):** Verified working cleanly against `DIFF_BASE=HEAD`.

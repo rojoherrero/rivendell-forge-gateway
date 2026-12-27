@@ -1,0 +1,34 @@
+# cargo-mutants configuration for rivendell-forge-gateway (cargo-mutants 27.1.0)
+# Scoped to high-leverage domain policy, BFF session orchestration, crypto,
+# rate limiting, JWKS verification/caching, cookie parsing, and config validation.
+
+examine_globs = [
+    "src/domain/model.rs",
+    "src/domain/policy.rs",
+    "src/domain/errors.rs",
+    "src/app/bff_service.rs",
+    "src/app/session_manager.rs",
+    "src/adapter/crypto/mod.rs",
+    "src/adapter/ratelimit/mod.rs",
+    "src/adapter/jwks/mod.rs",
+    "src/adapter/jwks/cache.rs",
+    "src/adapter/http/cookie.rs",
+    "src/config/duration.rs",
+    "src/config/loader.rs",
+]
+
+exclude_globs = [
+    "**/tests.rs",
+    "**/remote_tests.rs",
+    "src/main.rs",
+    "src/logging.rs",
+    "src/observability/**",
+    "src/adapter/identity/**",
+    "src/adapter/proxy/**",
+    "src/adapter/http/router.rs",
+    "src/adapter/http/handlers.rs",
+    "src/adapter/http/middleware.rs",
+    "src/adapter/http/error.rs",
+]
+
+exclude_re = []

@@ -7,7 +7,8 @@ use base64::Engine;
 
 use super::duration::parse_duration_str;
 use super::{
-    decode_session_key, load_config_from, load_healthcheck_port_from, validate_config, AppConfig,
+    decode_session_key, load_config_from, load_healthcheck_port, load_healthcheck_port_from,
+    validate_config, AppConfig,
 };
 
 fn load_valid_config() -> AppConfig {
@@ -193,6 +194,90 @@ fn validates_zero_durations_empty_auth_claims_and_sampler() {
     bad.observability.otlp_endpoint = "".into();
     bad.observability.sampler = "bogus_sampler".into();
     assert!(validate_config(&bad).is_err());
+
+    // HTTPS upstreams are permitted; non-HTTP(S) schemes are rejected.
+    let mut https_ok = base.clone();
+    https_ok.upstreams.identity = "https://identity.rivendell.internal".into();
+    assert!(validate_config(&https_ok).is_ok());
+
+    let mut bad = base.clone();
+    bad.upstreams.identity = "ftp://identity.rivendell.internal".into();
+    assert!(validate_config(&bad).is_err());
+
+    // Zero port / max_body_bytes / empty cookie_name rejected.
+    let mut bad = base.clone();
+    bad.server.port = 0;
+    assert!(validate_config(&bad).is_err());
+
+    let mut bad = base.clone();
+    bad.proxy.max_body_bytes = 0;
+    assert!(validate_config(&bad).is_err());
+
+    let mut bad = base.clone();
+    bad.session.cookie_name = "  ".into();
+    assert!(validate_config(&bad).is_err());
+
+    // Either empty CSRF header_name or empty header_value is rejected independently.
+    let mut bad = base.clone();
+    bad.csrf.header_name = " ".into();
+    assert!(validate_config(&bad).is_err());
+
+    let mut bad = base.clone();
+    bad.csrf.header_value = "".into();
+    assert!(validate_config(&bad).is_err());
+
+    // Either zero auth_per_minute or zero auth_burst is rejected independently.
+    let mut bad = base.clone();
+    bad.rate_limit.auth_per_minute = 0;
+    assert!(validate_config(&bad).is_err());
+
+    let mut bad = base.clone();
+    bad.rate_limit.auth_burst = 0;
+    assert!(validate_config(&bad).is_err());
+
+    // Out-of-range or non-finite sampler_arg is rejected.
+    for invalid_arg in [f64::NAN, f64::INFINITY, -0.1, 1.1] {
+        let mut bad = base.clone();
+        bad.observability.sampler_arg = invalid_arg;
+        assert!(validate_config(&bad).is_err());
+    }
+}
+
+#[test]
+fn parses_false_and_invalid_boolean_env_overrides() {
+    let dir = tempfile::tempdir().unwrap();
+    let overlay_path = dir.path().join("bool-overlay.yaml");
+    fs::write(
+        &overlay_path,
+        "server:\n  trust_proxy_headers: true\nsession:\n  cookie_secure: true\n",
+    )
+    .unwrap();
+
+    for (val_a, val_b) in [("false", "0"), ("no", "FALSE")] {
+        let mut env = HashMap::new();
+        env.insert("SESSION_KEY".to_string(), "ab".repeat(32));
+        env.insert("TRUST_PROXY_HEADERS".to_string(), val_a.to_string());
+        env.insert("SESSION_COOKIE_SECURE".to_string(), val_b.to_string());
+
+        let cfg = load_config_from(
+            "config/default.yaml",
+            Some(overlay_path.to_str().unwrap()),
+            |k| env.get(k).cloned(),
+        )
+        .unwrap();
+        assert!(!cfg.server.trust_proxy_headers);
+        assert!(!cfg.session.cookie_secure);
+    }
+
+    let mut bad_env = HashMap::new();
+    bad_env.insert("SESSION_KEY".to_string(), "ab".repeat(32));
+    bad_env.insert("TRUST_PROXY_HEADERS".to_string(), "maybe".to_string());
+    assert!(load_config_from("config/default.yaml", None, |k| bad_env.get(k).cloned()).is_err());
+}
+
+#[test]
+fn default_healthcheck_port_reads_local_default_yaml() {
+    assert_eq!(load_healthcheck_port().unwrap(), 8080);
 }
 
 #[test]
@@ -203,6 +288,11 @@ fn fails_fast_without_session_key_or_invalid_key() {
     assert!(decode_session_key("").is_err());
     assert!(decode_session_key("too-short").is_err());
     assert_eq!(decode_session_key(&"ab".repeat(32)).unwrap(), [0xabu8; 32]);
+
+    // 43-char URL-safe base64 key made entirely of ASCII hex digits must still decode as base64,
+    // not hex (ensuring hex fast-path requires BOTH len == 64 AND all hex digits).
+    let b64_all_hex = "A".repeat(43);
+    assert_eq!(decode_session_key(&b64_all_hex).unwrap(), [0u8; 32]);
 }
 
 #[test]

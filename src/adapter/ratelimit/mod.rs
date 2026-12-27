@@ -45,11 +45,8 @@ impl TokenBucketRateLimiter {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .len()
     }
-}
 
-impl RateLimiter for TokenBucketRateLimiter {
-    fn check(&self, client_key: &str) -> RateLimitDecision {
-        let now = Instant::now();
+    pub(crate) fn check_at(&self, client_key: &str, now: Instant) -> RateLimitDecision {
         let mut guard = self
             .buckets
             .lock()
@@ -102,6 +99,12 @@ impl RateLimiter for TokenBucketRateLimiter {
     }
 }
 
+impl RateLimiter for TokenBucketRateLimiter {
+    fn check(&self, client_key: &str) -> RateLimitDecision {
+        self.check_at(client_key, Instant::now())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -145,5 +148,50 @@ mod tests {
         // Existing tracked IPs remain isolated and untouched.
         assert!(!limiter.check("198.51.100.1").allowed);
         assert!(limiter.check("198.51.100.2").allowed);
+    }
+
+    #[test]
+    fn refills_tokens_accurately_and_computes_exact_retry_after_seconds() {
+        // 6 req/min => 0.1 tokens/sec (10s per token), burst = 2.
+        let limiter = TokenBucketRateLimiter::new(6, 2);
+        let t0 = Instant::now();
+
+        assert!(limiter.check_at("10.0.0.1", t0).allowed);
+        assert!(limiter.check_at("10.0.0.1", t0).allowed);
+
+        // Immediately depleted: 0.0 tokens -> needs 1.0 token -> 10s wait.
+        let blocked_zero = limiter.check_at("10.0.0.1", t0);
+        assert!(!blocked_zero.allowed);
+        assert_eq!(blocked_zero.retry_after_secs, 10);
+
+        // After 5s: refilled to 0.5 tokens -> needs 0.5 tokens -> 5s wait.
+        let t1 = t0 + Duration::from_secs(5);
+        let blocked_half = limiter.check_at("10.0.0.1", t1);
+        assert!(!blocked_half.allowed);
+        assert_eq!(blocked_half.retry_after_secs, 5);
+
+        // After another 5s (10s total): refilled to 1.0 token -> allowed.
+        let t2 = t1 + Duration::from_secs(5);
+        assert!(limiter.check_at("10.0.0.1", t2).allowed);
+    }
+
+    #[test]
+    fn evicts_idle_buckets_at_exact_idle_boundary() {
+        let limiter = TokenBucketRateLimiter::with_max_keys(6, 2, 1);
+        let t0 = Instant::now();
+
+        assert!(limiter.check_at("10.0.0.1", t0).allowed);
+        assert_eq!(limiter.tracked_key_count(), 1);
+
+        // Just before IDLE_EVICT_AFTER: key is not idle, new IP routes to overflow bucket.
+        let t_before = t0 + IDLE_EVICT_AFTER - Duration::from_secs(1);
+        assert!(limiter.check_at("10.0.0.2", t_before).allowed);
+        assert_eq!(limiter.tracked_key_count(), 2);
+
+        // At exact IDLE_EVICT_AFTER since both last refills: idle entries are evicted,
+        // leaving room to track the new IP directly without overflow.
+        let t_at_boundary = t_before + IDLE_EVICT_AFTER;
+        assert!(limiter.check_at("10.0.0.3", t_at_boundary).allowed);
+        assert_eq!(limiter.tracked_key_count(), 1);
     }
 }
