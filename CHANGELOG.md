@@ -4,6 +4,21 @@ Reverse-chronological record of completed slices, refactors, verification result
 
 ---
 
+## 2026-12-29 — Slice 21 (Wave 6): Local Development Ergonomics (`make run-local`)
+
+### Summary of Changes
+- **Local Run Target (`Makefile`):**
+  - Added `run-local` to `.PHONY` with overridable `LOCAL_SECRETS_DIR` (`../rivendell-forge-docs/infra/.local-secrets`) and `LOCAL_SESSION_KEY_FILE` (`$(LOCAL_SECRETS_DIR)/session_key`).
+  - Added a fail-fast check if `$(LOCAL_SESSION_KEY_FILE)` is missing or empty, printing an actionable hint to run `../rivendell-forge-docs/infra/up.sh --deps-only` first, before running `SESSION_KEY_FILE="$(LOCAL_SESSION_KEY_FILE)" cargo run`.
+- **Configuration Verification & Documentation (`config/default.yaml`, `README.md`):**
+  - Verified `config/default.yaml` defaults match local execution (`:8080`, `localhost:8081`–`:8084` backend upstreams, `localhost:5173`–`:5176` frontend upstreams, `http://localhost:8081/.well-known/jwks.json`, `cookie_secure: false`, and `http://localhost:8080` CSRF origin).
+  - Documented the `../rivendell-forge-docs/infra/up.sh --deps-only` + `make run-local` workflow in `README.md`.
+
+### Metrics & Verification
+- **Dry-Run & Quality Gates:** `make -n run-local`, `make fmt`, `make lint`, and `make test` (**42/42** tests passing) verified clean.
+
+---
+
 ## 2026-12-27 — Slice 11 (Wave 1): Mutation Testing Integration (`cargo-mutants`)
 
 ### Summary of Changes
