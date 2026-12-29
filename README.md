@@ -18,9 +18,21 @@ Single-origin **Edge Gateway and Token-Handler BFF** (`:8080`) for **The Forge o
 - **Spec:** [Spec 009 — Edge Gateway & Lean BFF](https://github.com/rojoherrero/rivendell-forge-docs/blob/main/specs/009-edge-gateway-bff.md)
 - **Rust Baseline:** [ADR 0007 — Rust Service Baseline & Testing](https://github.com/rojoherrero/rivendell-forge-docs/blob/main/adr/0007-rust-service-stack-and-testing.md)
 
+## Running Locally
+
+Start the shared local infrastructure dependencies and hydrate the local session key first, then run the gateway on `:8080` using `config/default.yaml` (`localhost:8081`–`:8084` backend upstreams and `localhost:5173`–`:5176` frontend upstreams):
+
+```bash
+../rivendell-forge-docs/infra/up.sh --deps-only
+make run-local
+```
+
+`make run-local` sets `SESSION_KEY_FILE` to `../rivendell-forge-docs/infra/.local-secrets/session_key` (overridable via `LOCAL_SECRETS_DIR` / `LOCAL_SESSION_KEY_FILE`) and fails fast with a setup hint if the key file is missing or empty.
+
 ## Quality Gates & Commands
 
 ```bash
+make run-local    # Run gateway locally on :8080 using hydrated local session_key
 make fmt          # cargo fmt --check
 make lint         # cargo clippy --all-targets -- -D warnings
 make test         # Unit & mock-upstream HTTP router tests

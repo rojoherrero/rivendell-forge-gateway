@@ -3,8 +3,10 @@ MUTATION_BADGE_SCRIPT := ../rivendell-forge-docs/scripts/update-mutation-badge.s
 MUTATION_MIN_SCORE ?= 85
 DIFF_BASE ?= HEAD
 COVERAGE_IGNORE := (tests/|tests\.rs$$|test_fakes\.rs$$|src/main\.rs$$)
+LOCAL_SECRETS_DIR ?= ../rivendell-forge-docs/infra/.local-secrets
+LOCAL_SESSION_KEY_FILE ?= $(LOCAL_SECRETS_DIR)/session_key
 
-.PHONY: fmt lint test coverage mutants mutants-diff build-image
+.PHONY: fmt lint test coverage mutants mutants-diff build-image run-local
 
 fmt:
 	cargo fmt --check
@@ -52,3 +54,10 @@ mutants-diff:
 
 build-image:
 	podman build --network=host -t rivendell-forge-gateway:local -f Containerfile .
+
+run-local:
+	@if [ ! -s "$(LOCAL_SESSION_KEY_FILE)" ]; then \
+		echo "Missing or empty $(LOCAL_SESSION_KEY_FILE). Run ../rivendell-forge-docs/infra/up.sh --deps-only first." >&2; \
+		exit 1; \
+	fi
+	SESSION_KEY_FILE="$(LOCAL_SESSION_KEY_FILE)" cargo run
